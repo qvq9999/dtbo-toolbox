@@ -61,6 +61,8 @@ sealed class UpdateUiState {
     data class Error(val message: String) : UpdateUiState()
 }
 
+enum class ChangelogMode { NewVersion, History }
+
 class AppState(val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val operationMutex = Mutex()
@@ -119,6 +121,8 @@ class AppState(val context: Context) {
     var updateMessage by mutableStateOf<String?>(null)
         private set
     var pendingInstallUri by mutableStateOf<Uri?>(null)
+        private set
+    var changelogDialog by mutableStateOf<ChangelogMode?>(null)
         private set
     private val updatePrefs = context.getSharedPreferences("dtbo_settings", Context.MODE_PRIVATE)
     val logs = mutableStateListOf<LogEntry>()
@@ -247,6 +251,10 @@ class AppState(val context: Context) {
             return
         }
         initialized = true
+        if (updatePrefs.getInt(KEY_UPDATE_LAST_SEEN_CODE, 0) < BuildConfig.VERSION_CODE) {
+            updatePrefs.edit().putInt(KEY_UPDATE_LAST_SEEN_CODE, BuildConfig.VERSION_CODE).apply()
+            changelogDialog = ChangelogMode.NewVersion
+        }
         checkUpdate(force = false)
         refreshSettingsInfo()
         io {
@@ -635,6 +643,14 @@ class AppState(val context: Context) {
     fun dismissUpdateDialog() {
         if (updateState !is UpdateUiState.Checking) updateState = UpdateUiState.Idle
         updateMessage = null
+    }
+
+    fun openChangelog(history: Boolean) {
+        changelogDialog = if (history) ChangelogMode.History else ChangelogMode.NewVersion
+    }
+
+    fun dismissChangelog() {
+        changelogDialog = null
     }
 
     fun downloadUpdate(release: UpdateChecker.ReleaseInfo) {
@@ -1109,6 +1125,7 @@ class AppState(val context: Context) {
         const val KEY_BUNDLE_FAST_TOGGLES = "dtbo_session_fast_toggles"
         const val KEY_UPDATE_LAST_CHECK = "update_last_check_ms"
         const val KEY_UPDATE_IGNORED_TAG = "update_ignored_tag"
+        const val KEY_UPDATE_LAST_SEEN_CODE = "update_last_seen_code"
         const val KEY_BUNDLE_TAB = "dtbo_session_tab"
         const val KEY_BUNDLE_SCROLL = "dtbo_session_scroll_"
         const val PAGE_COUNT = 5

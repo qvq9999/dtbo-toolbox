@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -34,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -187,6 +189,7 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
                 UpdateDialog(state)
+                ChangelogDialog(state)
             }
         }
     }
@@ -952,6 +955,8 @@ private fun SettingsPage(state: AppState, onPickFolder: () -> Unit) {
     ) {
         SettingsInfoRow("项目", "DTBO 工具箱")
         SettingsInfoRow("版本", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        SettingsInfoRow("适配机型", "真我 GT7 Pro（RMX5010）")
+        SettingsLinksRow("开源仓库", listOf("GitHub" to GITHUB_REPO_URL, "Gitee" to GITEE_REPO_URL))
         val updateButtonLabel = when (val us = state.updateState) {
             UpdateUiState.Idle -> "检查更新"
             UpdateUiState.Checking -> "正在检查更新…"
@@ -960,14 +965,14 @@ private fun SettingsPage(state: AppState, onPickFolder: () -> Unit) {
             is UpdateUiState.Error -> "检查失败，点击重试"
         }
         Spacer(Modifier.height(10.dp))
+        ActionButton("更新日志", modifier = Modifier.fillMaxWidth(), style = "soft", onClick = { state.openChangelog(history = true) })
+        Spacer(Modifier.height(6.dp))
         ActionButton(
             updateButtonLabel, modifier = Modifier.fillMaxWidth(),
             enabled = !state.busy && state.updateState !is UpdateUiState.Checking,
             style = if (state.updateState is UpdateUiState.Available) "primary" else "soft",
             onClick = { state.checkUpdate(force = true) },
         )
-        SettingsLinksRow("开源仓库", listOf("GitHub" to GITHUB_REPO_URL, "Gitee" to GITEE_REPO_URL))
-        SettingsInfoRow("适配机型", "真我 GT7 Pro（RMX5010）")
     }
 }
 
@@ -1003,7 +1008,7 @@ private fun UpdateDialog(state: AppState) {
     val error = (state.updateState as? UpdateUiState.Error)?.takeIf { state.updateMessage != null }
     val upToDate = (state.updateState as? UpdateUiState.UpToDate)?.takeIf { it.manual }
     val release = available?.release
-    if (release == null && error == null && upToDate == null) return
+    if (state.changelogDialog != null || (release == null && error == null && upToDate == null)) return
     val title = when {
         release != null -> "发现新版本 ${release.versionName}"
         error != null -> "检查更新失败"
@@ -1086,6 +1091,60 @@ private fun UpdateDialog(state: AppState) {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ChangelogDialog(state: AppState) {
+    val mode = state.changelogDialog ?: return
+    val cs = COUITheme.colorScheme
+    val entries = if (mode == ChangelogMode.History) Changelog.history else listOf(Changelog.latest)
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)).clickable { state.dismissChangelog() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Card(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).clickable { },
+            cornerRadius = 14.dp, insideMargin = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconBubble(COUIIcons.Info, AccentViolet)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (mode == ChangelogMode.History) "更新日志" else "欢迎使用 ${Changelog.latest.version}",
+                        style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary,
+                    )
+                    Text(
+                        if (mode == ChangelogMode.History) "历史版本更新记录" else "${Changelog.latest.version} (${Changelog.latest.code}) · 相较 0.1.0",
+                        style = COUITheme.textStyles.bodyS, color = cs.labelSecondary,
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Column(Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
+                entries.forEachIndexed { index, rel ->
+                    if (index > 0) Spacer(Modifier.height(14.dp))
+                    Text("v${rel.version} (${rel.code}) · ${rel.date}", style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.SemiBold), color = cs.primary)
+                    if (rel.features.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text("新功能", style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.Medium), color = cs.labelPrimary)
+                        for (line in rel.features) {
+                            Text("· $line", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 3.dp))
+                        }
+                    }
+                    if (rel.optimizations.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("优化", style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.Medium), color = cs.labelPrimary)
+                        for (line in rel.optimizations) {
+                            Text("· $line", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 3.dp))
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            ActionButton("知道了", modifier = Modifier.fillMaxWidth(), style = "primary", onClick = { state.dismissChangelog() })
         }
     }
 }
