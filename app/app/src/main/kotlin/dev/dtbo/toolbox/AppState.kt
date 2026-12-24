@@ -56,7 +56,7 @@ data class LogEntry(val text: String, val isError: Boolean = false)
 sealed class UpdateUiState {
     object Idle : UpdateUiState()
     object Checking : UpdateUiState()
-    object UpToDate : UpdateUiState()
+    data class UpToDate(val manual: Boolean = false) : UpdateUiState()
     data class Available(val release: UpdateChecker.ReleaseInfo) : UpdateUiState()
     data class Error(val message: String) : UpdateUiState()
 }
@@ -612,10 +612,10 @@ class AppState(val context: Context) {
                 val ignored = updatePrefs.getString(KEY_UPDATE_IGNORED_TAG, null)
                 updateState = when {
                     release == null -> {
-                        if (force) updateMessage = "已是最新版本"
-                        UpdateUiState.UpToDate
+                        if (force) updateMessage = "当前已是最新版本"
+                        UpdateUiState.UpToDate(force)
                     }
-                    release.tag == ignored -> UpdateUiState.UpToDate
+                    release.tag == ignored -> UpdateUiState.UpToDate(force)
                     else -> UpdateUiState.Available(release)
                 }
             } catch (e: Exception) {
@@ -628,7 +628,7 @@ class AppState(val context: Context) {
 
     fun dismissUpdate(tag: String) {
         updatePrefs.edit().putString(KEY_UPDATE_IGNORED_TAG, tag).apply()
-        updateState = UpdateUiState.UpToDate
+        updateState = UpdateUiState.UpToDate(false)
         updateMessage = null
     }
 

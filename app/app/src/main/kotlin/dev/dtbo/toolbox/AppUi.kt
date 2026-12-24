@@ -88,7 +88,6 @@ import io.github.suqi8.coui.kmp.icon.extended.Refresh
 import io.github.suqi8.coui.kmp.icon.extended.ScreenCapture
 import io.github.suqi8.coui.kmp.icon.extended.Settings
 import io.github.suqi8.coui.kmp.icon.extended.SettingsFill
-import io.github.suqi8.coui.kmp.overlay.OverlayDialog
 import io.github.suqi8.coui.kmp.icon.extended.Tune
 import io.github.suqi8.coui.kmp.icon.extended.UploadCloud
 import io.github.suqi8.coui.kmp.theme.COUITheme
@@ -953,14 +952,20 @@ private fun SettingsPage(state: AppState, onPickFolder: () -> Unit) {
     ) {
         SettingsInfoRow("项目", "DTBO 工具箱")
         SettingsInfoRow("版本", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
-        val updateSummary = when (val us = state.updateState) {
-            UpdateUiState.Idle -> "点击检查"
-            UpdateUiState.Checking -> "检查中…"
-            UpdateUiState.UpToDate -> state.updateMessage ?: "已是最新版本"
+        val updateButtonLabel = when (val us = state.updateState) {
+            UpdateUiState.Idle -> "检查更新"
+            UpdateUiState.Checking -> "正在检查更新…"
+            is UpdateUiState.UpToDate -> "已是最新版本"
             is UpdateUiState.Available -> "发现新版本 ${us.release.versionName}"
             is UpdateUiState.Error -> "检查失败，点击重试"
         }
-        SettingsInfoRow("检查更新", updateSummary, valueColor = if (state.updateState is UpdateUiState.Available) cs.primary else cs.labelSecondary, onClick = { state.checkUpdate(force = true) })
+        Spacer(Modifier.height(10.dp))
+        ActionButton(
+            updateButtonLabel, modifier = Modifier.fillMaxWidth(),
+            enabled = !state.busy && state.updateState !is UpdateUiState.Checking,
+            style = if (state.updateState is UpdateUiState.Available) "primary" else "soft",
+            onClick = { state.checkUpdate(force = true) },
+        )
         SettingsLinksRow("开源仓库", listOf("GitHub" to GITHUB_REPO_URL, "Gitee" to GITEE_REPO_URL))
         SettingsInfoRow("适配机型", "真我 GT7 Pro（RMX5010）")
     }
@@ -996,59 +1001,89 @@ private fun UpdateDialog(state: AppState) {
     val context = LocalContext.current
     val available = state.updateState as? UpdateUiState.Available
     val error = (state.updateState as? UpdateUiState.Error)?.takeIf { state.updateMessage != null }
+    val upToDate = (state.updateState as? UpdateUiState.UpToDate)?.takeIf { it.manual }
     val release = available?.release
-    OverlayDialog(
-        show = release != null || error != null,
-        title = if (release != null) "发现新版本 ${release.versionName}" else "检查更新失败",
-        summary = release?.let { "来源 ${it.source} · ${it.tag} · ${formatUpdateSize(it.sizeBytes)}" } ?: "",
-        onDismissRequest = { state.dismissUpdateDialog() },
+    if (release == null && error == null && upToDate == null) return
+    val title = when {
+        release != null -> "发现新版本 ${release.versionName}"
+        error != null -> "检查更新失败"
+        else -> "已是最新版本"
+    }
+    val subtitle = release?.let { "来源 ${it.source} · ${it.tag} · ${formatUpdateSize(it.sizeBytes)}" }
+        ?: if (upToDate != null) "当前版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})" else ""
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)).clickable { state.dismissUpdateDialog() },
+        contentAlignment = Alignment.Center,
     ) {
-        Column(Modifier.fillMaxWidth()) {
-            if (release != null) {
-                val notes = release.notes.trim().take(400)
-                if (notes.isNotBlank()) {
-                    Text(notes, style = COUITheme.textStyles.bodyS, color = cs.labelPrimary, maxLines = 6)
-                    Spacer(Modifier.height(10.dp))
+        Card(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp).clickable { },
+            cornerRadius = 24.dp, insideMargin = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconBubble(if (release != null) COUIIcons.Refresh else COUIIcons.Info, if (release != null) cs.primary else AccentViolet)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(title, style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary, maxLines = 2)
+                    if (subtitle.isNotBlank()) Text(subtitle, style = COUITheme.textStyles.bodyS, color = cs.labelSecondary, maxLines = 2)
                 }
-                val progress = state.updateProgress
-                if (progress != null) {
-                    Box(Modifier.fillMaxWidth().height(6.dp).background(cs.labelSecondary.copy(alpha = 0.25f), RoundedCornerShape(3.dp))) {
-                        Box(Modifier.fillMaxWidth(progress / 100f).height(6.dp).background(cs.primary, RoundedCornerShape(3.dp)))
+            }
+            Spacer(Modifier.height(14.dp))
+            when {
+                release != null -> {
+                    val notes = release.notes.trim().take(400)
+                    if (notes.isNotBlank()) {
+                        Text(notes, style = COUITheme.textStyles.bodyS, color = cs.labelPrimary, maxLines = 6)
+                        Spacer(Modifier.height(10.dp))
                     }
-                    Text("下载并校验中 $progress%", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 4.dp))
-                    Spacer(Modifier.height(8.dp))
-                }
-                val msg = state.updateMessage
-                if (msg != null) {
-                    Text(msg, style = COUITheme.textStyles.bodyXS, color = cs.error)
-                    Spacer(Modifier.height(8.dp))
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val installUri = state.pendingInstallUri
-                    when {
-                        installUri != null -> ActionButton("立即安装", modifier = Modifier.weight(1f), style = "primary", onClick = { requestInstall(context, installUri) })
-                        release.sha256 != null -> ActionButton(
-                            if (progress == null) "下载并校验" else "校验中…",
-                            modifier = Modifier.weight(1f), enabled = progress == null, style = "primary",
-                            onClick = { state.downloadUpdate(release) },
-                        )
-                        else -> ActionButton("前往下载", modifier = Modifier.weight(1f), style = "primary", onClick = { openUrl(context, release.releaseUrl) })
+                    val progress = state.updateProgress
+                    if (progress != null) {
+                        Box(Modifier.fillMaxWidth().height(6.dp).background(cs.labelSecondary.copy(alpha = 0.25f), RoundedCornerShape(3.dp))) {
+                            Box(Modifier.fillMaxWidth(progress / 100f).height(6.dp).background(cs.primary, RoundedCornerShape(3.dp)))
+                        }
+                        Text("下载并校验中 $progress%", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 4.dp))
+                        Spacer(Modifier.height(8.dp))
                     }
-                    if (release.sha256 != null) {
-                        ActionButton("浏览器", modifier = Modifier.weight(1f), style = "soft", onClick = { openUrl(context, release.releaseUrl) })
+                    val msg = state.updateMessage
+                    if (msg != null) {
+                        Text(msg, style = COUITheme.textStyles.bodyXS, color = cs.error)
+                        Spacer(Modifier.height(8.dp))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val installUri = state.pendingInstallUri
+                        when {
+                            installUri != null -> ActionButton("立即安装", modifier = Modifier.weight(1f), style = "primary", onClick = { requestInstall(context, installUri) })
+                            release.sha256 != null -> ActionButton(
+                                if (progress == null) "下载并校验" else "校验中…",
+                                modifier = Modifier.weight(1f), enabled = progress == null, style = "primary",
+                                onClick = { state.downloadUpdate(release) },
+                            )
+                            else -> ActionButton("前往下载", modifier = Modifier.weight(1f), style = "primary", onClick = { openUrl(context, release.releaseUrl) })
+                        }
+                        if (release.sha256 != null) {
+                            ActionButton("浏览器", modifier = Modifier.weight(1f), style = "soft", onClick = { openUrl(context, release.releaseUrl) })
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ActionButton("忽略此版本", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdate(release.tag) })
+                        ActionButton("关闭", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdateDialog() })
                     }
                 }
-                Spacer(Modifier.height(6.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ActionButton("忽略此版本", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdate(release.tag) })
-                    ActionButton("关闭", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdateDialog() })
+                error != null -> {
+                    Text(error.message, style = COUITheme.textStyles.bodyS, color = cs.error, maxLines = 4)
+                    Spacer(Modifier.height(14.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ActionButton("重试", modifier = Modifier.weight(1f), style = "primary", onClick = { state.checkUpdate(force = true) })
+                        ActionButton("关闭", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdateDialog() })
+                    }
                 }
-            } else {
-                Text(error?.message.orEmpty(), style = COUITheme.textStyles.bodyS, color = cs.error, maxLines = 4)
-                Spacer(Modifier.height(14.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ActionButton("重试", modifier = Modifier.weight(1f), style = "primary", onClick = { state.checkUpdate(force = true) })
-                    ActionButton("关闭", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdateDialog() })
+                else -> {
+                    Text("暂无可用更新，当前已是最新版本。", style = COUITheme.textStyles.bodyS, color = cs.labelPrimary)
+                    Spacer(Modifier.height(14.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ActionButton("查看发布页", modifier = Modifier.weight(1f), style = "soft", onClick = { openUrl(context, GITEE_REPO_URL + "/releases") })
+                        ActionButton("关闭", modifier = Modifier.weight(1f), style = "primary", onClick = { state.dismissUpdateDialog() })
+                    }
                 }
             }
         }
