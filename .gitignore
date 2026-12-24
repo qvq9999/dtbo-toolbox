@@ -1,0 +1,26 @@
+# Android / Gradle / IDE
+*.iml
+.idea/
+.gradle/
+.kotlin/
+**/build/
+build/
+local.properties
+
+# Signing secrets and local key stores
+app/keystore.properties
+app/release-signing/
+*.jks
+*.keystore
+
+# OS / temporary files
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
+
+# Large local fixtures / reference dumps / built binaries
+analysis/
+references/
+dist/
+*.img

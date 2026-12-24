@@ -1,0 +1,976 @@
+package dev.dtbo.toolbox
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.OpenableColumns
+import androidx.compose.foundation.ScrollState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import dev.dtbo.core.Change
+import dev.dtbo.core.DisplayEditor
+import dev.dtbo.core.DtboCompatibility
+import dev.dtbo.core.HmbirdScan
+import dev.dtbo.core.NamedU32
+import dev.dtbo.core.PowerEditor
+import dev.dtbo.core.sha256Hex
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.util.UUID
+
+data class ExternalFlash(
+    val name: String, val bytes: ByteArray, val sha256: String, val info: AvbSigner.AvbInfo,
+)
+
+private data class EntryDerived(
+    val thresholds: List<NamedU32>,
+    val hmbirdScan: HmbirdScan?,
+    val refreshSupport: DisplayEditor.RefreshSupport,
+)
+
+data class LogEntry(val text: String, val isError: Boolean = false)
+
+class AppState(val context: Context) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val operationMutex = Mutex()
+    private var activeOperations = 0
+    private var planJob: Job? = null
+    private var planVersion = 0L
+    private var confirmedFlashVersion = -1L
+    private var confirmedFlashSlot: String? = null
+    private var confirmedFlashBackup: Boolean? = null
+    private var confirmedExternalSha: String? = null
+    private var confirmedExternalSlot: String? = null
+    private var confirmedExternalBackup: Boolean? = null
+    private var signedSavedResult: ExportStorage.ExportResult? = null
+    private var shutdownBaseline = 3000
+    private var pendingSavedState: Bundle? = null
+    private var sessionToken: String? = null
+    var initialized: Boolean = false
+        private set
+    var selectedTab by mutableStateOf(0)
+    val pageScrollPositions = mutableStateMapOf<Int, Int>()
+    private val pageScrollStates = mutableMapOf<Int, ScrollState>()
+
+    /** Reuses the same ScrollState object when Android recreates the Activity in-process. */
+    fun scrollStateFor(tab: Int): ScrollState =
+        pageScrollStates.getOrPut(tab) { ScrollState(pageScrollPositions[tab] ?: 0) }
+
+    var device by mutableStateOf(DeviceInfo())
+    var status by mutableStateOf("准备中…")
+    var busy by mutableStateOf(false)
+    var planning by mutableStateOf(false)
+    var image by mutableStateOf<LoadedImage?>(null)
+    var entrySummaries by mutableStateOf<List<String>>(emptyList())
+    var selectedEntry by mutableStateOf(0)
+    var autoTargetReason by mutableStateOf("")
+    var hmbirdOn by mutableStateOf(false)
+    var shutdownTarget by mutableStateOf(3000)
+    private var shutdownTouched by mutableStateOf(false)
+    var refreshTargetHz by mutableStateOf(120)
+    var refreshSupport by mutableStateOf(DisplayEditor.RefreshSupport(null, false, false, false))
+    var hmbirdScan by mutableStateOf<HmbirdScan?>(null)
+    var thresholds by mutableStateOf<List<NamedU32>>(emptyList())
+    var plan by mutableStateOf<PatchPlan?>(null)
+    var planError by mutableStateOf<String?>(null)
+    var changes by mutableStateOf<List<Change>>(emptyList())
+    var notes by mutableStateOf<List<String>>(emptyList())
+    val logs = mutableStateListOf<LogEntry>()
+
+    // AVB signing + current-slot flashing
+    var signedImage by mutableStateOf<ByteArray?>(null)
+    var signedInfo by mutableStateOf<String?>(null)
+    var avbInfo by mutableStateOf<AvbSigner.AvbInfo?>(null)
+    var flashConfirm by mutableStateOf(false)
+    var externalConfirm by mutableStateOf(false)
+    var externalFlash by mutableStateOf<ExternalFlash?>(null)
+    var flashMessage by mutableStateOf<String?>(null)
+    var flashMessageIsError by mutableStateOf(false)
+        private set
+    /** True after a verified dtbo write; the primary action stays "reboot" until the device restarts. */
+    var flashSucceeded by mutableStateOf(false)
+        private set
+    var lastFlashBackupPath by mutableStateOf<String?>(null)
+        private set
+    var exportMessage by mutableStateOf<String?>(null)
+    var storagePermissionRequest by mutableStateOf(0)
+    private var afterStoragePermission: (() -> Unit)? = null
+
+    // Settings
+    var exportLocation by mutableStateOf(ExportStorage.load(context))
+        private set
+    var exportLocationValid by mutableStateOf(ExportStorage.isAccessValid(context, exportLocation))
+        private set
+    var cacheBytes by mutableStateOf(0L)
+        private set
+    var cacheFiles by mutableStateOf(0)
+        private set
+    var backupBeforeFlash by mutableStateOf(AppSettings.backupBeforeFlash(context))
+        private set
+
+    // Cloud model spoofing
+    private val cloudPrefs = context.getSharedPreferences("cosa_spoofer", Context.MODE_PRIVATE)
+    var fakePrjname by mutableStateOf(CloudCode.sanitize(cloudPrefs.getString("fake_prjname", null)))
+        private set
+    var cloudMessage by mutableStateOf<String?>(null)
+
+    val activeSlot: String?
+        get() = activeSlotFrom(device.slot)
+    val currentSlotLetter: String
+        get() = activeSlot ?: "?"
+
+    fun log(msg: String, isError: Boolean = false) {
+        logs.add(0, LogEntry(java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date()) + "  " + msg, isError))
+        if (logs.size > 200) while (logs.size > 200) logs.removeAt(logs.size - 1)
+    }
+
+    private fun io(block: suspend () -> Unit) {
+        scope.launch {
+            activeOperations++
+            busy = true
+            try {
+                operationMutex.withLock { block() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                status = "出错：${e.message ?: e.javaClass.simpleName}"
+                log("错误：${e.message ?: e.javaClass.simpleName}", isError = true)
+            } finally {
+                activeOperations = (activeOperations - 1).coerceAtLeast(0)
+                busy = activeOperations > 0
+            }
+        }
+    }
+
+    private fun resetWriteConfirmations(clearMessage: Boolean = true) {
+        flashConfirm = false
+        externalConfirm = false
+        confirmedFlashVersion = -1L
+        confirmedFlashSlot = null
+        confirmedFlashBackup = null
+        confirmedExternalSha = null
+        confirmedExternalSlot = null
+        confirmedExternalBackup = null
+        if (clearMessage) setFlashMessage(null, false)
+    }
+
+    private fun setFlashMessage(message: String?, isError: Boolean = false) {
+        flashMessage = message
+        flashMessageIsError = isError
+    }
+
+    private fun invalidateSignedArtifacts(clearMessages: Boolean = true) {
+        signedImage = null
+        signedInfo = null
+        signedSavedResult = null
+        resetWriteConfirmations(clearMessage = clearMessages)
+        if (clearMessages) exportMessage = null
+    }
+
+    private fun cancelPlanWork() {
+        planJob?.cancel()
+        planJob = null
+        planVersion++
+        planning = false
+    }
+
+    private suspend fun probeDeviceIntoState() {
+        val previousSlot = activeSlot
+        val d = withContext(Dispatchers.IO) { Engine.probe() }
+        device = d
+        if (previousSlot != activeSlot) resetWriteConfirmations()
+    }
+
+    /** MainActivity passes its savedInstanceState so system-recreated tasks can restore once. */
+    fun attachSavedState(savedInstanceState: Bundle) {
+        pendingSavedState = savedInstanceState
+        selectedTab = savedInstanceState.getInt(KEY_BUNDLE_TAB, 0).coerceIn(0, PAGE_COUNT - 1)
+        for (i in 0 until PAGE_COUNT) {
+            pageScrollPositions[i] = savedInstanceState.getInt("$KEY_BUNDLE_SCROLL$i", 0)
+        }
+    }
+
+    /**
+     * Startup: probe the device. A session is restored only when Android recreated this Activity
+     * from saved instance state (same task). A fresh launch, including after removing the app from
+     * recents, starts clean. Legacy persistent-session storage from older builds is deleted.
+     */
+    fun initialize(initialUri: Uri? = null) {
+        if (initialized) {
+            if (initialUri != null) importUri(initialUri)
+            return
+        }
+        initialized = true
+        refreshSettingsInfo()
+        io {
+            status = "正在检测设备…"
+            probeDeviceIntoState()
+            purgeLegacyPersistentSession()
+            val saved = pendingSavedState
+            pendingSavedState = null
+            if (saved != null) {
+                selectedTab = saved.getInt(KEY_BUNDLE_TAB, 0).coerceIn(0, PAGE_COUNT - 1)
+                for (i in 0 until PAGE_COUNT) pageScrollPositions[i] = saved.getInt("$KEY_BUNDLE_SCROLL$i", 0)
+            }
+            val restored = if (saved != null) {
+                restoreSavedSession(saved)
+            } else {
+                sessionToken = null
+                withContext(Dispatchers.IO) { clearSessionCacheNow() }
+                false
+            }
+            if (initialUri != null) {
+                importUriInternal(initialUri)
+            } else {
+                status = if (restored) "已恢复上次会话 · 条目 #$selectedEntry"
+                else if (device.rootGranted) "Root 已连接 · 当前槽 ${currentSlotLetter.uppercase()}" else "未取得 root · 可离线导入镜像"
+            }
+            refreshCacheStats()
+        }
+    }
+
+    fun refreshDevice() = io {
+        status = "正在检测设备…"
+        probeDeviceIntoState()
+        // Refreshing is a new device snapshot: never leave a previously armed write confirmation.
+        resetWriteConfirmations()
+        if (image != null) schedulePlan()
+        status = if (device.rootGranted) "Root 已连接 · 当前槽 ${currentSlotLetter.uppercase()}" else "未取得 root · 可离线导入镜像"
+        log("设备 ${device.brand}/${device.model} · Android ${device.android} · 当前槽 ${currentSlotLetter.uppercase()} · prjname ${device.prjname}")
+    }
+
+    fun readDeviceDtbo() = io {
+        val path = device.dtboDevice
+        if (path.isEmpty()) { status = "未找到 dtbo 分区"; return@io }
+        status = "正在读取当前槽 dtbo…"
+        val r = withContext(Dispatchers.IO) { Engine.readPartition(path) }
+        if (!r.ok || r.out.isEmpty()) { status = "读取失败"; log("读取 $path 失败 ${r.err.take(120)}"); return@io }
+        val loaded = withContext(Dispatchers.IO) { Engine.loadFromBytes("partition:$path", r.out) }
+        adoptImage(loaded)
+        status = "已读取当前槽 DTBO · ${loaded.image.entries.size} 个条目"
+        log("读取当前槽 DTBO 成功 · ${loaded.image.entries.size} 条目 · ${loaded.raw.size} 字节")
+    }
+
+    private fun readUriBytes(uri: Uri, limit: Long = MAX_IMAGE_BYTES): ByteArray {
+        if (uri.scheme == "file") {
+            val file = File(uri.path ?: throw IllegalStateException("empty file uri"))
+            if (file.length() > limit) throw IOException("镜像超过 ${limit / 1024 / 1024} MiB 上限")
+            return file.inputStream().use { readLimited(it, limit) }
+        }
+        val input = context.contentResolver.openInputStream(uri) ?: throw IllegalStateException("无法打开文件")
+        return input.use { readLimited(it, limit) }
+    }
+
+    private fun readLimited(input: InputStream, limit: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read == 0) continue
+            total += read
+            if (total > limit) throw IOException("镜像超过 ${limit / 1024 / 1024} MiB 上限")
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    private suspend fun importUriInternal(uri: Uri) {
+        status = "正在导入镜像…"
+        if (device.model == "-") device = withContext(Dispatchers.IO) { Engine.probe() }
+        val bytes = withContext(Dispatchers.IO) { readUriBytes(uri) }
+        val name = uri.lastPathSegment ?: "imported.img"
+        val loaded = withContext(Dispatchers.IO) { Engine.loadFromBytes(name, bytes) }
+        adoptImage(loaded)
+        status = "已导入 $name · ${loaded.image.entries.size} 个条目"
+        log("导入 $name · ${loaded.image.entries.size} 个条目")
+    }
+
+    fun importUri(uri: Uri) = io { importUriInternal(uri) }
+
+    /** Reads the selected image's own project/hardware/panel data; imported images are not assumed to be the runtime partition. */
+    private suspend fun autoPickEntry(loaded: LoadedImage): Pair<Int, String> {
+        val pick = withContext(Dispatchers.IO) {
+            DtboCompatibility.pick(loaded.image, device.prjname, device.dtboIdx, device.panelName, loaded.fromPartition)
+        }
+        return pick.index to pick.reason
+    }
+
+    private fun clearSessionCacheNow() {
+        runCatching { CacheManager.clear(context.cacheDir, context.filesDir, null) }
+    }
+
+    /** Called only when the task really finishes (Back or removal from recents), not on backgrounding. */
+    fun disposeForTaskRemoval() {
+        clearSessionCacheNow()
+        scope.cancel()
+    }
+
+    private fun purgeLegacyPersistentSession() {
+        runCatching { File(context.filesDir, "session").deleteRecursively() }
+        runCatching { File(context.filesDir, "backups").deleteRecursively() }
+        runCatching { File(context.filesDir, "last_signed_dtbo.img").delete() }
+        runCatching { context.deleteSharedPreferences("dtbo_session") }
+    }
+
+    private suspend fun cacheSessionImage(loaded: LoadedImage) {
+        try {
+            val token = UUID.randomUUID().toString()
+            withContext(Dispatchers.IO) {
+                val d = File(context.cacheDir, "session").apply { mkdirs() }
+                d.listFiles()?.forEach { if (it.name != "$token.img") it.deleteRecursively() }
+                val tmp = File(d, "$token.tmp")
+                val dst = File(d, "$token.img")
+                FileOutputStream(tmp).use { out ->
+                    out.write(loaded.raw)
+                    out.flush()
+                    out.fd.sync()
+                }
+                if (!tmp.renameTo(dst)) {
+                    dst.delete()
+                    if (!tmp.renameTo(dst)) throw IllegalStateException("无法写入会话镜像")
+                }
+            }
+            sessionToken = token
+        } catch (e: Exception) {
+            sessionToken = null
+            log("会话缓存失败：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /** Tiny task-scoped state for Android's saved-instance bundle; the 25 MB image stays in cache. */
+    fun saveToSavedState(outState: Bundle) {
+        outState.putInt(KEY_BUNDLE_TAB, selectedTab)
+        for (i in 0 until PAGE_COUNT) {
+            outState.putInt("$KEY_BUNDLE_SCROLL$i", pageScrollStates[i]?.value ?: pageScrollPositions[i] ?: 0)
+        }
+        val img = image ?: return
+        val token = sessionToken ?: return
+        outState.putString(KEY_BUNDLE_TOKEN, token)
+        outState.putString(KEY_BUNDLE_SHA, img.sha256)
+        outState.putString(KEY_BUNDLE_SOURCE, img.sourceName)
+        outState.putInt(KEY_BUNDLE_ENTRY, selectedEntry)
+        outState.putString(KEY_BUNDLE_REASON, autoTargetReason)
+        outState.putBoolean(KEY_BUNDLE_HMBIRD, hmbirdOn)
+        outState.putInt(KEY_BUNDLE_SHUTDOWN, shutdownTarget)
+        outState.putBoolean(KEY_BUNDLE_SHUTDOWN_TOUCHED, shutdownTouched)
+        outState.putInt(KEY_BUNDLE_REFRESH, refreshTargetHz)
+    }
+
+    private suspend fun restoreSavedSession(saved: Bundle): Boolean {
+        val token = saved.getString(KEY_BUNDLE_TOKEN) ?: return false
+        val dst = File(File(context.cacheDir, "session"), "$token.img")
+        if (!dst.isFile) {
+            log("恢复会话失败：缓存镜像不存在")
+            return false
+        }
+        val expectedSha = saved.getString(KEY_BUNDLE_SHA, null)
+        val source = saved.getString(KEY_BUNDLE_SOURCE, "saved.img") ?: "saved.img"
+        val loaded = try {
+            val bytes = withContext(Dispatchers.IO) { dst.readBytes() }
+            if (expectedSha != null && sha256Hex(bytes) != expectedSha) throw IllegalStateException("保存的镜像哈希不一致")
+            withContext(Dispatchers.IO) { Engine.loadFromBytes(source, bytes) }
+        } catch (e: Exception) {
+            log("恢复会话失败：${e.message ?: e.javaClass.simpleName}")
+            clearSessionCacheNow()
+            return false
+        }
+        sessionToken = token
+        adoptImage(loaded, restored = saved)
+        log("已恢复会话 · ${loaded.sourceName} · 条目 #$selectedEntry · 设置已还原")
+        return true
+    }
+
+    private suspend fun adoptImage(loaded: LoadedImage, restored: Bundle? = null) {
+        cancelPlanWork()
+        plan = null
+        changes = emptyList()
+        notes = emptyList()
+        planError = null
+        thresholds = emptyList()
+        hmbirdScan = null
+        refreshSupport = DisplayEditor.RefreshSupport(null, false, false, false)
+        avbInfo = null
+        invalidateSignedArtifacts()
+        image = loaded
+        val (picked, pickedReason) = autoPickEntry(loaded)
+        if (restored != null) {
+            selectedEntry = restored.getInt(KEY_BUNDLE_ENTRY, picked).takeIf { it in loaded.image.entries.indices } ?: picked
+            autoTargetReason = restored.getString(KEY_BUNDLE_REASON, pickedReason)?.takeIf { it.isNotBlank() } ?: pickedReason
+        } else {
+            selectedEntry = picked
+            autoTargetReason = pickedReason
+        }
+        externalFlash = null
+        if (restored == null) cacheSessionImage(loaded)
+        entrySummaries = withContext(Dispatchers.IO) { loaded.image.entries.indices.map { Engine.entrySummary(loaded, it) } }
+        refreshEntry(restored)
+    }
+
+    private suspend fun refreshEntry(restored: Bundle? = null) {
+        val img = image ?: return
+        val idx = selectedEntry.coerceIn(0, img.image.entries.size - 1)
+        val panelName = device.panelName
+        // Derive everything off the main thread first, then publish one coherent snapshot. A
+        // failure cannot leave half of the previous image's capabilities next to the new image.
+        val derived = withContext(Dispatchers.IO) {
+            val blob = Engine.inspectEntry(img, idx)
+            EntryDerived(
+                thresholds = Engine.thresholds(blob),
+                hmbirdScan = Engine.hmbirdScan(blob),
+                refreshSupport = Engine.refreshSupport(blob, panelName),
+            )
+        }
+        thresholds = derived.thresholds
+        hmbirdScan = derived.hmbirdScan
+        refreshSupport = derived.refreshSupport
+        hmbirdOn = false
+        refreshTargetHz = 120
+        // Prefer the threshold the running charger actually exposes. An overlay entry may only
+        // contain another battery profile, while the base DTB's matching profile stays active.
+        val originalShutdown = device.runtimeVbatUvMv
+            ?: thresholds.firstOrNull { it.name == "oplus_spec,vbat_uv_thr_mv" }?.value?.toInt()
+            ?: 3000
+        shutdownBaseline = originalShutdown.coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
+        shutdownTarget = shutdownBaseline
+        shutdownTouched = false
+        if (restored != null) {
+            val scan = hmbirdScan
+            hmbirdOn = restored.getBoolean(KEY_BUNDLE_HMBIRD, false) && scan != null &&
+                !scan.alreadyPresent && scan.targetFragments.isNotEmpty()
+            shutdownTarget = restored.getInt(KEY_BUNDLE_SHUTDOWN, shutdownTarget)
+                .coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
+            shutdownTouched = restored.getBoolean(KEY_BUNDLE_SHUTDOWN_TOUCHED, shutdownTarget != shutdownBaseline)
+            val canOc = refreshSupport.found && refreshSupport.has120 && refreshSupport.whitelisted
+            refreshTargetHz = restored.getInt(KEY_BUNDLE_REFRESH, 120).takeIf { it == 144 && canOc } ?: 120
+        }
+        resetWriteConfirmations()
+        val recognizedPanels = refreshSupport.profiles.joinToString("/").ifEmpty { device.panelName ?: "-" }
+        log((if (restored != null) "恢复目标条目 #$idx" else "自动定位条目 #$idx") + "（$autoTargetReason）· ${thresholds.size} 项关机阈值 · 面板 $recognizedPanels" +
+            (device.batteryType?.let { " · 电池 $it" } ?: "") + (device.runtimeVbatUvMv?.let { " · 运行时截止 ${it}mV" } ?: ""))
+        schedulePlan()
+    }
+
+    /**
+     * Latest-wins plan rebuild. Old artifacts are invalidated synchronously, every older job is
+     * cancelled, and a result is accepted only if it still belongs to the current image/version.
+     */
+    private fun schedulePlan() {
+        planJob?.cancel()
+        val version = ++planVersion
+        invalidateSignedArtifacts()
+        plan = null
+        changes = emptyList()
+        notes = emptyList()
+        planError = null
+        val img = image
+        if (img == null) {
+            planning = false
+            return
+        }
+        val entry = selectedEntry
+        val hmbird = hmbirdOn
+        val shutdown = shutdownTarget.takeIf { shutdownTouched }
+        val refresh = refreshTargetHz
+        val panel = device.panelName
+        val battery = device.batteryType
+        planning = true
+        planJob = scope.launch {
+            try {
+                val p = withContext(Dispatchers.IO) {
+                    Engine.buildPlan(img, entry, hmbird, shutdown, refresh, panel, battery)
+                }
+                if (version != planVersion || image !== img) return@launch
+                plan = p
+                changes = p.changes
+                notes = p.notes
+                planError = null
+                planning = false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (version == planVersion && image === img) {
+                    plan = null
+                    changes = emptyList()
+                    notes = emptyList()
+                    planError = e.message ?: e.javaClass.simpleName
+                    planning = false
+                    log("计划失败：${planError}")
+                }
+            }
+        }
+    }
+
+    fun setHmbird(on: Boolean) { if (busy) return; hmbirdOn = on; schedulePlan() }
+    fun updateShutdownTarget(v: Int) {
+        if (busy) return
+        shutdownTarget = v.coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
+        shutdownTouched = shutdownTarget != shutdownBaseline
+        schedulePlan()
+    }
+    fun updateRefreshTarget(hz: Int) { if (busy) return; refreshTargetHz = if (hz == 144) 144 else 120; schedulePlan() }
+
+    // ---- Settings ---------------------------------------------------------------------------
+
+    fun refreshCacheStats() {
+        val snap = CacheManager.snapshot(context.cacheDir, context.filesDir)
+        cacheBytes = snap.bytes
+        cacheFiles = snap.files
+    }
+
+    fun refreshSettingsInfo() {
+        exportLocation = ExportStorage.load(context)
+        exportLocationValid = ExportStorage.isAccessValid(context, exportLocation)
+        refreshCacheStats()
+    }
+
+    /** Applies a persisted SAF tree chosen in the Settings page. */
+    fun selectExportLocation(uri: Uri) {
+        if (busy) return
+        try {
+            val location = ExportStorage.selectTree(context, uri)
+            exportLocation = location
+            exportLocationValid = true
+            signedSavedResult = null
+            resetWriteConfirmations()
+            exportMessage = null
+            val msg = "保存位置已设为：${location.displayLabel}"
+            log(msg)
+        } catch (e: Exception) {
+            val msg = "设置保存位置失败：${e.message ?: e.javaClass.simpleName}"
+            log(msg, isError = true)
+        }
+    }
+
+    fun resetExportLocation() {
+        if (busy) return
+        try {
+            val location = ExportStorage.resetToDefault(context)
+            exportLocation = location
+            exportLocationValid = true
+            signedSavedResult = null
+            resetWriteConfirmations()
+            exportMessage = null
+            val msg = "已恢复默认保存位置：Download"
+            log(msg)
+        } catch (e: Exception) {
+            val msg = "恢复默认保存位置失败：${e.message ?: e.javaClass.simpleName}"
+            log(msg, isError = true)
+        }
+    }
+
+    /**
+     * Clears previous unpack/repack/signing/session caches. The active in-memory session image is
+     * kept so an in-process Activity recreation can still restore the current task.
+     */
+    fun clearCaches() {
+        if (busy) return
+        io {
+            try {
+                val preserve = sessionToken?.let { File(File(context.cacheDir, "session"), "$it.img") }?.takeIf { it.isFile }
+                val result = withContext(Dispatchers.IO) {
+                    CacheManager.clear(context.cacheDir, context.filesDir, preserve)
+                }
+                refreshCacheStats()
+                val suffix = if (preserve != null) "，当前会话镜像已保留" else ""
+                val msg = "已清理缓存 ${CacheManager.formatBytes(result.freedBytes)}（${result.removedEntries} 项）$suffix"
+                log(msg)
+            } catch (e: Exception) {
+                val msg = "清理缓存失败：${e.message ?: e.javaClass.simpleName}"
+                log(msg, isError = true)
+                throw e
+            }
+        }
+    }
+
+    /** Controls whether a verified flash first exports the untouched target slot image. */
+    fun updateBackupBeforeFlash(enabled: Boolean) {
+        if (busy) return
+        backupBeforeFlash = enabled
+        AppSettings.setBackupBeforeFlash(context, enabled)
+        // The write confirmation text changes with this policy; require a fresh confirmation.
+        resetWriteConfirmations()
+        val msg = if (enabled) "已开启：刷入前保存原版镜像" else "已关闭：刷入时不自动保存原版镜像"
+        log(msg)
+    }
+
+    private suspend fun signIfNeeded(): ByteArray {
+        if (planning) throw IllegalStateException("修改计划仍在计算，请稍后")
+        val version = planVersion
+        signedImage?.let { return it }
+        val p = plan ?: throw IllegalStateException("尚无可导出的改动")
+        val img = image ?: throw IllegalStateException("未载入镜像")
+        val (bytes, info, infoText) = withContext(Dispatchers.IO) {
+            val inf = avbInfo ?: AvbSigner.readInfo(context, img.raw)
+            val signed = AvbSigner.signPatched(context, inf, p.patchedDtbo)
+            Triple(signed, inf, "AVB hash footer · ${inf.algorithm} · AOSP testkey · ${signed.size} 字节")
+        }
+        if (version != planVersion || plan !== p) throw IllegalStateException("修改设置已变化，请重新导出")
+        avbInfo = info
+        signedImage = bytes
+        signedInfo = infoText
+        signedSavedResult = null
+        return bytes
+    }
+
+    /**
+     * Every internally generated AVB-signed image lands in the configured DTBO save location.
+     * Covers both the export button and the signing step that arms the in-app flash confirmation.
+     * Reuses the same saved artifact while the signed bytes are still the current cached result.
+     */
+    private suspend fun ensureSignedImageSaved(): ExportStorage.ExportResult {
+        val bytes = signIfNeeded()
+        val sha = sha256Hex(bytes)
+        signedSavedResult?.takeIf { it.sha256 == sha }?.let { return it }
+        val res = withContext(Dispatchers.IO) {
+            ExportStorage.save(context, SignedImageNaming.fileName(), bytes, exportLocation)
+        }
+        signedSavedResult = res
+        return res
+    }
+
+    /**
+     * Android 8/9 need WRITE_EXTERNAL_STORAGE for the public Download directory. On Android 10+
+     * MediaStore.Downloads needs no permission, and a SAF tree carries its own grant.
+     */
+    private fun requireLegacyStoragePermission(action: () -> Unit): Boolean {
+        if (!exportLocation.isDefault) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return false
+        if (context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) return false
+        afterStoragePermission = action
+        storagePermissionRequest++
+        status = "需要存储权限才能写入 Download 文件夹"
+        return true
+    }
+
+    fun onStoragePermissionResult(granted: Boolean) {
+        val action = afterStoragePermission
+        afterStoragePermission = null
+        if (granted) {
+            action?.invoke()
+        } else {
+            val msg = "未授予存储权限，操作已取消"
+            exportMessage = msg
+            resetWriteConfirmations(clearMessage = false)
+            setFlashMessage(msg, isError = true)
+            status = msg
+            log(msg, isError = true)
+        }
+    }
+
+    /** Common export pipeline: writes to the configured location and verifies SHA-256 on read-back. */
+    private fun exportImage(label: String, produce: suspend () -> Pair<String, ByteArray>) {
+        exportMessage = null
+        io {
+            val targetLabel = exportLocation.displayLabel
+            status = "正在导出$label 到 $targetLabel…"
+            try {
+                val (requestedName, bytes) = produce()
+                val res = withContext(Dispatchers.IO) { ExportStorage.save(context, requestedName, bytes, exportLocation) }
+                val msg = "已导出$label → ${res.displayLocation}（${res.size} 字节）"
+                exportMessage = msg
+                status = msg
+                log("已导出$label · ${res.displayLocation} · ${res.size} 字节 · SHA-256 回读一致（${res.sha256.take(16)}…）")
+                refreshCacheStats()
+            } catch (e: Exception) {
+                exportMessage = "导出失败：${e.message ?: e.javaClass.simpleName}"
+                throw e
+            }
+        }
+    }
+
+    fun exportOriginal() {
+        if (busy) return
+        val img = image ?: return
+        if (requireLegacyStoragePermission { exportOriginal() }) return
+        exportImage("原版 DTBO") { "dtbo_original_${img.sha256.take(8)}.img" to img.raw }
+    }
+
+    fun exportPatched() {
+        if (busy || planning) return
+        val version = planVersion
+        val p = plan ?: return
+        if (p.changes.isEmpty()) return
+        if (requireLegacyStoragePermission { exportPatched() }) return
+        exportMessage = null
+        io {
+            status = "正在生成重签镜像并保存到 ${exportLocation.displayLabel}…"
+            try {
+                if (version != planVersion || plan !== p) throw IllegalStateException("修改设置已变化，请重新导出")
+                val res = ensureSignedImageSaved()
+                val msg = "已导出修改版 DTBO（AVB 重签） → ${res.displayLocation}（${res.size} 字节）"
+                exportMessage = msg
+                status = msg
+                log("已用 AOSP testkey 重签并保存修改版 · ${res.displayLocation} · ${res.size} 字节 · SHA ${res.sha256.take(16)}…")
+                refreshCacheStats()
+            } catch (e: Exception) {
+                exportMessage = "导出失败：${e.message ?: e.javaClass.simpleName}"
+                throw e
+            }
+        }
+    }
+
+    private fun flashGateError(): String? {
+        if (!device.rootGranted) return "未取得 root 权限"
+        if (!device.bootUnlocked) return "仅 orange + unlocked 允许刷入"
+        if (activeSlot == null) return "无法识别当前槽位"
+        return null
+    }
+
+    fun flash() {
+        if (busy || planning) return
+        if (flashSucceeded) { setFlashMessage("镜像已刷入成功，请先重启设备", isError = false); return }
+        val p = plan ?: return
+        if (p.changes.isEmpty()) { setFlashMessage("没有改动", isError = false); return }
+        val gate = flashGateError()
+        if (gate != null) {
+            setFlashMessage("刷入门禁：$gate", isError = true)
+            log("刷入被拒绝：$gate", isError = true)
+            return
+        }
+        val slot = activeSlot ?: return
+        if (!flashConfirm) {
+            if (requireLegacyStoragePermission { flash() }) return
+            val version = planVersion
+            val backupPolicy = backupBeforeFlash
+            io {
+                status = "正在生成重签镜像并保存到 ${exportLocation.displayLabel}…"
+                try {
+                    val saved = ensureSignedImageSaved()
+                    val bytes = signedImage ?: throw IllegalStateException("重签镜像未生成")
+                    flashConfirm = true
+                    confirmedFlashVersion = version
+                    confirmedFlashSlot = slot
+                    confirmedFlashBackup = backupPolicy
+                    confirmedExternalSha = null
+                    confirmedExternalSlot = null
+                    confirmedExternalBackup = null
+                    externalConfirm = false
+                    lastFlashBackupPath = null
+                    val backupNote = if (backupPolicy) "刷入前保存原版镜像" else "刷入前不保存原版镜像"
+                    setFlashMessage("${signedInfo}；已保存 ${saved.displayLocation}；目标当前槽 ${slot.uppercase()}；$backupNote。再次点击确认写入。")
+                    log("待刷入当前槽 ${slot.uppercase()}（dtbo_$slot） · SHA ${sha256Hex(bytes).take(16)} · 已保存 ${saved.displayLocation}")
+                    status = "重签完成，已保存 ${saved.displayLocation}，等待确认写入当前槽 ${slot.uppercase()}"
+                } catch (e: Exception) {
+                    setFlashMessage("重签镜像生成或保存失败：${e.message ?: e.javaClass.simpleName}", isError = true)
+                    throw e
+                }
+            }
+        } else {
+            if (confirmedFlashVersion != planVersion || confirmedFlashSlot != slot ||
+                confirmedFlashBackup != backupBeforeFlash || signedImage == null
+            ) {
+                resetWriteConfirmations()
+                setFlashMessage("确认已失效，请重新确认当前槽位与当前改动", isError = true)
+                return
+            }
+            if (backupBeforeFlash && requireLegacyStoragePermission { flash() }) return
+            flashConfirm = false
+            confirmedFlashVersion = -1L
+            confirmedFlashSlot = null
+            confirmedFlashBackup = null
+            val signed = signedImage ?: return
+            val backupPolicy = backupBeforeFlash
+            io {
+                status = "正在写入当前槽 ${slot.uppercase()}（dtbo_$slot）…"
+                lastFlashBackupPath = null
+                val res = withContext(Dispatchers.IO) {
+                    flashSignedToPartition(context, signed, slot, backupPolicy)
+                }
+                if (res.ok) {
+                    flashSucceeded = true
+                    lastFlashBackupPath = res.backupLocation
+                    setFlashMessage("刷入成功：${res.message}", isError = false)
+                    log("刷入成功当前槽 ${slot.uppercase()}（dtbo_$slot）：${res.message}")
+                    status = "已写入当前槽 ${slot.uppercase()} 并回读校验，重启后生效"
+                } else {
+                    val reason = "刷入失败：${res.message}"
+                    setFlashMessage(reason, isError = true)
+                    log("刷入失败当前槽 ${slot.uppercase()}（dtbo_$slot）：${res.message}", isError = true)
+                    status = reason
+                }
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String {
+        val fromProvider = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+        return fromProvider?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "selected.img"
+    }
+
+    /** Select any signed full-partition dtbo.img, validate its structure + embedded AVB signature. */
+    fun pickFlashUri(uri: Uri) = io {
+        resetWriteConfirmations()
+        status = "正在读取并校验所选 dtbo 镜像…"
+        try {
+            val name = withContext(Dispatchers.IO) { queryDisplayName(uri) }
+            val bytes = withContext(Dispatchers.IO) { readUriBytes(uri) }
+            val loaded = withContext(Dispatchers.IO) { Engine.loadFromBytes(name, bytes) }
+            val footer = loaded.avb ?: throw IllegalStateException("所选镜像没有 AVB footer，不是可刷入的完整签名镜像")
+            if (footer.vbmetaSize <= 0) throw IllegalStateException("AVB footer 无效")
+            if (footer.vbmetaOffset < 0 || footer.vbmetaOffset > bytes.size.toLong() - footer.vbmetaSize) {
+                throw IllegalStateException("AVB footer 的 vbmeta 范围越界")
+            }
+            val info = withContext(Dispatchers.IO) { AvbSigner.inspect(context, bytes) }
+            if (info.partitionName != "dtbo") throw IllegalStateException("AVB 分区名为 ${info.partitionName}，不是 dtbo")
+            if (bytes.size.toLong() != info.partitionSize) {
+                throw IllegalStateException("镜像大小 ${bytes.size} 与 AVB 分区大小 ${info.partitionSize} 不一致，必须是完整分区镜像")
+            }
+            withContext(Dispatchers.IO) { AvbSigner.verify(context, info, bytes) }
+            val sha = sha256Hex(bytes)
+            externalFlash = ExternalFlash(name, bytes, sha, info)
+            status = "所选镜像校验通过 · $name"
+            log("外部刷入镜像校验通过 · $name · ${bytes.size} 字节 · SHA ${sha.take(16)}… · ${info.algorithm}")
+        } catch (e: Exception) {
+            externalFlash = null
+            setFlashMessage("所选镜像不可用：${e.message ?: e.javaClass.simpleName}", isError = true)
+            throw e
+        }
+    }
+
+    fun flashExternal() {
+        if (busy) return
+        if (flashSucceeded) { setFlashMessage("镜像已刷入成功，请先重启设备", isError = false); return }
+        val ext = externalFlash ?: return
+        val gate = flashGateError()
+        if (gate != null) {
+            setFlashMessage("刷入门禁：$gate", isError = true)
+            log("刷入被拒绝：$gate", isError = true)
+            return
+        }
+        val slot = activeSlot ?: return
+        if (!externalConfirm) {
+            externalConfirm = true
+            flashConfirm = false
+            confirmedFlashVersion = -1L
+            confirmedFlashSlot = null
+            confirmedFlashBackup = null
+            confirmedExternalSha = ext.sha256
+            confirmedExternalSlot = slot
+            confirmedExternalBackup = backupBeforeFlash
+            lastFlashBackupPath = null
+            val backupNote = if (backupBeforeFlash) "刷入前保存原版镜像" else "刷入前不保存原版镜像"
+            setFlashMessage("待刷入所选镜像 ${ext.name} · ${ext.bytes.size} 字节 · SHA ${ext.sha256.take(16)}…；目标当前槽 ${slot.uppercase()}；$backupNote。再次点击确认写入。")
+            log("待刷入外部镜像 ${ext.name} · SHA ${ext.sha256.take(16)}")
+            return
+        }
+        if (confirmedExternalSha != ext.sha256 || confirmedExternalSlot != slot ||
+            confirmedExternalBackup != backupBeforeFlash || externalFlash !== ext
+        ) {
+            resetWriteConfirmations()
+            setFlashMessage("确认已失效，请重新确认所选镜像与当前槽位", isError = true)
+            return
+        }
+        if (backupBeforeFlash && requireLegacyStoragePermission { flashExternal() }) return
+        externalConfirm = false
+        confirmedExternalSha = null
+        confirmedExternalSlot = null
+        confirmedExternalBackup = null
+        val bytes = ext.bytes
+        val name = ext.name
+        val backupPolicy = backupBeforeFlash
+        io {
+            status = "正在写入所选镜像到当前槽 ${slot.uppercase()}（dtbo_$slot）…"
+            lastFlashBackupPath = null
+            val res = withContext(Dispatchers.IO) {
+                flashSignedToPartition(context, bytes, slot, backupPolicy)
+            }
+            if (res.ok) {
+                externalFlash = null
+                flashSucceeded = true
+                lastFlashBackupPath = res.backupLocation
+                setFlashMessage("刷入成功：${res.message}", isError = false)
+                log("刷入成功所选镜像 $name 到当前槽 ${slot.uppercase()}（dtbo_$slot）：${res.message}")
+                status = "已写入当前槽 ${slot.uppercase()} 并回读校验，重启后生效"
+            } else {
+                val reason = "刷入失败：${res.message}"
+                setFlashMessage(reason, isError = true)
+                log("刷入失败所选镜像 $name 到当前槽 ${slot.uppercase()}（dtbo_$slot）：${res.message}", isError = true)
+                status = reason
+            }
+        }
+    }
+
+    /** Primary action after a verified write: reboot so the newly written dtbo becomes active. */
+    fun rebootDevice() {
+        if (busy || !flashSucceeded) return
+        io {
+            status = "正在重启设备…"
+            val r = withContext(Dispatchers.IO) { Engine.su("reboot", 20) }
+            if (r.ok) {
+                setFlashMessage("已发出重启指令，设备即将重启…", isError = false)
+                log("重启设备：已发出重启指令")
+                status = "正在重启设备…"
+            } else {
+                val detail = r.err.trim().ifEmpty { r.text.trim() }.ifEmpty { "退出码 ${r.exit}，未返回错误输出" }
+                val reason = "重启失败：$detail"
+                setFlashMessage(reason, isError = true)
+                log("重启设备失败：$detail", isError = true)
+                status = reason
+            }
+        }
+    }
+
+    /** Persists the selected preset model code for the LSPosed remote preferences. */
+    fun saveFakePrjname(value: String) {
+        val v = value.trim()
+        if (!CloudCode.isValid(v)) { cloudMessage = "机型代码需为 5–6 位数字"; return }
+        fakePrjname = v
+        cloudPrefs.edit().putString("fake_prjname", v).apply()
+        cloudMessage = "已保存机型代码 $v，点击下方按钮应用到云控"
+    }
+
+    /** One tap: persist the selected model code, clear com.oplus.cosa data, then write modified model cache. */
+    fun applyCloudReset() {
+        if (busy) return
+        val code = fakePrjname.trim()
+        if (!CloudCode.isValid(code)) { cloudMessage = "机型代码需为 5–6 位数字"; return }
+        fakePrjname = code
+        cloudPrefs.edit().putString("fake_prjname", code).apply()
+        io {
+            status = "正在写入机型并重置云控…"
+            val res = withContext(Dispatchers.IO) { CloudReset.apply(context.applicationContext, code) }
+            cloudMessage = res.message
+            log("云控重置：${res.message}")
+            status = "就绪"
+        }
+    }
+
+    private companion object {
+        const val KEY_BUNDLE_TOKEN = "dtbo_session_token"
+        const val KEY_BUNDLE_SHA = "dtbo_session_sha"
+        const val KEY_BUNDLE_SOURCE = "dtbo_session_source"
+        const val KEY_BUNDLE_ENTRY = "dtbo_session_entry"
+        const val KEY_BUNDLE_REASON = "dtbo_session_reason"
+        const val KEY_BUNDLE_HMBIRD = "dtbo_session_hmbird"
+        const val KEY_BUNDLE_SHUTDOWN = "dtbo_session_shutdown"
+        const val KEY_BUNDLE_SHUTDOWN_TOUCHED = "dtbo_session_shutdown_touched"
+        const val KEY_BUNDLE_REFRESH = "dtbo_session_refresh"
+        const val KEY_BUNDLE_TAB = "dtbo_session_tab"
+        const val KEY_BUNDLE_SCROLL = "dtbo_session_scroll_"
+        const val PAGE_COUNT = 5
+        const val MAX_IMAGE_BYTES = 64L * 1024 * 1024
+    }
+}

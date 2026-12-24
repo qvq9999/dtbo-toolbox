@@ -1,0 +1,173 @@
+<!-- 发布前可按需补充 LICENSE 文件。 -->
+
+<p align="center">
+  <img src="docs/icon/ic_launcher_master_1024.png" width="104" alt="DTBO 工具箱图标" />
+</p>
+
+<h1 align="center">DTBO 工具箱</h1>
+
+<p align="center">
+  面向真我 GT7 Pro 的 DTBO 二进制解析、修改、AVB 重签与刷写工具
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Android-8.0%2B%20(minSdk%2026)-3ddc84?style=flat-square" alt="Android" />
+  <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff?style=flat-square" alt="Kotlin Compose" />
+  <img src="https://img.shields.io/badge/UI-COUI-0e9f8a?style=flat-square" alt="COUI" />
+  <img src="https://img.shields.io/badge/Nav-Liquid%20Glass-38bdf8?style=flat-square" alt="Liquid Glass" />
+  <img src="https://img.shields.io/badge/Version-0.1.0%20Public-10b981?style=flat-square" alt="Version 0.1.0" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/qvq9999/dtbo-toolbox">GitHub 仓库</a>
+  ·
+  <a href="https://github.com/qvq9999/dtbo-toolbox/releases">Releases 下载</a>
+</p>
+
+---
+
+## 项目预览卡片
+
+![DTBO 工具箱预览卡片](docs/preview-card.png)
+
+<table>
+  <tr>
+    <td width="25%" align="center" valign="top">
+      <strong>修改</strong><br />
+      <sub>风驰 HMBird 节点<br />关机阈值调节<br />144Hz 屏幕实验</sub>
+    </td>
+    <td width="25%" align="center" valign="top">
+      <strong>云控</strong><br />
+      <sub>项目号预设伪装<br />LSPosed 属性 Hook<br />一键重置云控</sub>
+    </td>
+    <td width="25%" align="center" valign="top">
+      <strong>刷写</strong><br />
+      <sub>仅刷当前活动槽<br />AVB testkey 重签<br />原版备份可选</sub>
+    </td>
+    <td width="25%" align="center" valign="top">
+      <strong>设置</strong><br />
+      <sub>自定义保存目录<br />解包/打包缓存清理<br />GitHub 项目信息</sub>
+    </td>
+  </tr>
+</table>
+
+## 项目介绍
+
+DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备树 overlay 工具。它直接解析 DTBO 表与二进制 FDT 树，按节点和属性的语义定位目标，不依赖固定的文件偏移；修改后重建目标 overlay 并保留其它条目的原始字节，随后通过随应用打包的 `avbtool` 和 AOSP RSA4096 testkey 生成合法的 AVB hash footer 与签名。
+
+项目把“DTBO 修改、云控机型伪装、当前槽刷写、导出与缓存管理”整合到同一个 COUI 风格界面中，并使用 Liquid Glass 底部导航栏。应用内置纯 Kotlin FDT/DTBO 解析器、AVB 校验/重签工具链和最小作用域的 LSPosed 模块。
+
+> [!WARNING]
+> **适配范围：目前仅适配真我 GT7 Pro（RMX5010）使用，其余机型大概率无效。**
+>
+> 关机阈值与电池 profile（如 `silicon_p_x24`）、屏幕面板时序（如 `AB849 P1 A0022`）、项目号、`dtbo` 分区大小与 AVB 参数均与机型/固件相关。请勿把本项目的修改结果直接用于其它型号或未核对的固件版本。
+
+## 核心功能
+
+### 修改页
+当前修改页只保留三项功能，未保留的温控、充电等功能已从代码中移除：
+
+- **风驰 HMBird 节点**：通过 `__fixups__` 的 `soc` 目标与 PMIC/重启锚点定位 fragment，插入 `oplus,hmbird/version_type/type = "HMBIRD_OGKI"`；已存在时不重复插入。
+- **关机阈值**：在 `2800–3060 mV` 范围内双向修改，按运行时电池 profile 补齐并同步欠压、关机上限、充电欠压与深度放电阈值。
+- **屏幕超频（实验）**：对白名单面板支持 144Hz 实验档位；AB849 采用克隆原生 120Hz timing 的新增档位方案，保留原生 120Hz 作为回退。
+
+### 云控页
+- 提供 `24831`（一加 15）、`24821`（一加 13T）、`24851`（一加 Ace 6）、`24875`（一加 13s）四个机型项目号预设。
+- 内置基于 libxposed API 101 的模块入口，静态作用域仅 `com.oplus.cosa`，只拦截返回 String 的 `SystemProperties.get/native_get*` 读取 `ro.boot.prjname` 的结果。
+- 一键执行清理 `com.oplus.cosa` 数据、写入 `prop_and_oplus_feature_sp.xml` 中的机型缓存，使修改在云控进程重新启动后生效。
+
+### 刷写页
+- **只刷当前活动槽**：不支持手动选择 A/B 槽，写入目标始终来自运行时当前槽位；写入前再次读取 bootconfig 核对槽位。
+- **当前修改结果或外部镜像**：可对当前修改结果重签后刷入，也可选择已通过 AVB 验签的外部 `dtbo.img`。
+- **可选刷入前备份**：在设置页开启时，写入前自动备份目标分区原版镜像并回读校验哈希；关闭时不自动保存原版镜像。
+- 写入完成后整分区回读 SHA-256 校验，主按钮切换为“重启设备”。
+
+### 设置页
+- **DTBO 保存位置**：默认保存到公共 `Download`，也可通过系统目录选择器指定任意可写文件夹，并持久化访问授权。
+- **刷入前保存原版镜像**：控制刷入前是否自动备份当前槽原版镜像。
+- **缓存管理**：清理解包/打包缓存、旧会话镜像副本和 AVB 临时文件，保留当前正在使用的会话镜像。
+- **关于**：展示项目信息、GitHub 仓库地址、适配机型说明和当前版本号。
+
+## 技术栈与实现要点
+
+| 模块 | 实现 |
+|---|---|
+| UI | Kotlin、Jetpack Compose、COUI 2.3.0、Kyant0 AndroidLiquidGlass |
+| 二进制引擎 | 纯 Kotlin JVM `:core:dtbo`，DTBO v0 表 + FDT v17 解析/序列化，非目标条目逐字节保留 |
+| AVB | 随包 AArch64 `avbtool` 与 OpenSSL 运行时，`SHA256_RSA4096`、AOSP testkey 重签、`verify_image` 验签 |
+| 刷入安全链 | bootconfig 解锁/orange 校验、写入前槽位复核、按设置备份、`dd` 写入、整分区 SHA-256 回读 |
+| 云控模块 | libxposed API 101、远程偏好 `cosa_spoofer/fake_prjname`、作用域 `com.oplus.cosa` |
+
+## 使用条件与边界
+
+1. **Root 权限**：读取分区、重签执行 AVB 工具和刷写分区均需要 root。
+2. **Bootloader 状态**：刷写门禁要求 `/proc/bootconfig` 中 `verifiedbootstate=orange` 且 `vbmeta.device_state=unlocked`；不依赖可被 root 模块伪装的 `getprop`。
+3. **AVB testkey**：重签使用公开 AOSP testkey，并非 OEM 私钥；bootloader 是否接受 testkey 签名镜像取决于设备本身的验证策略。验签通过不等于一定可启动。
+4. **云控伪装**：需要在 LSPosed 中启用模块并勾选 `com.oplus.cosa` 作用域；未启用 LSPosed 时只保证偏好与缓存写入流程，不保证 `SystemProperties` hook 生效。
+5. **144Hz 实验风险**：显示档位改动受面板 DDIC、驱动与固件版本限制，存在黑屏、花屏或触控/亮度异常风险。刷写前建议开启原版备份。
+6. **项目兼容性**：只承诺针对真我 GT7 Pro（RMX5010）的适配逻辑；其余机型大概率无效，仅可离线查看或研究结构。
+
+## 下载与版本
+
+当前公开首版版本号为 **`0.1.0`（versionCode 1）**。
+
+- GitHub Releases：<https://github.com/qvq9999/dtbo-toolbox/releases>
+- 源码目录内的构建产物：`dist/DTBOToolbox-0.1.0-release.apk`
+- 当前 Release APK：27,823,004 字节，SHA-256 `73325B3AC77DBABF310A82A2E8031CD7C23F0D215F7AFCD11D53EE3EA1004F99`
+- 签名证书 SHA-256（V2）：`fc5fc9ad41782b6614e64a1a49f2ebae21717647f8a05d9fb3515b286f3f71ad`（使用项目 Release 密钥签名）
+
+> 早期内部开发版曾使用过更高的 versionCode；从内部开发包覆盖安装公开 `0.1.0` 时，如系统提示降级安装，请先卸载旧开发包或备份后使用允许降级的安装方式。
+
+## 构建与测试
+
+环境要求：
+
+- JDK 17
+- Android SDK（`compileSdk 37.2`，`minSdk 26`，`targetSdk 36`）
+- Gradle 9.6.1（工程当前未附带 wrapper）
+
+PowerShell 构建示例：
+
+```powershell
+$env:JAVA_HOME = "D:\path\to\jdk-17"
+$env:ANDROID_HOME = "D:\path\to\android-sdk"
+& "D:\path\to\gradle-9.6.1\bin\gradle.bat" -p app `
+  :core:dtbo:test :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
+```
+
+Linux / macOS 示例：
+
+```bash
+export JAVA_HOME=/path/to/jdk-17
+export ANDROID_HOME=/path/to/android-sdk
+gradle -p app :core:dtbo:test :app:testDebugUnitTest :app:assembleDebug --no-daemon
+```
+
+签名说明：
+
+- Release 签名使用 `app/keystore.properties` 指向你的 keystore；该文件与 `app/release-signing/` 已写入 `.gitignore`，不会提交到仓库。
+- 未提供 `keystore.properties` 时仍可执行 Debug 构建；Release 构建会生成未签名 APK，可自行使用 `apksigner` 签名。
+- 本地 `sdk.dir` 可写在 `app/local.properties` 中（同样已忽略）。
+
+## 目录结构
+
+```text
+DTBO/
+├── app/                      # Android 应用与 :core:dtbo 核心模块
+│   ├── app/src/main/         # Compose UI、AVB、刷写、LSPosed 入口与资源
+│   └── core/dtbo/            # 纯 Kotlin DTBO/FDT 解析与修改库
+├── analysis/                 # 测试用真实镜像夹具与语义 diff 脚本
+├── docs/                     # 设计与验证文档、图标、预览卡片
+├── dist/                     # 构建出的正式 APK
+├── references/               # 原始参考脚本、DTS 与样本资料
+└── README.md
+```
+
+## GitHub 仓库地址
+
+- 仓库地址：<https://github.com/qvq9999/dtbo-toolbox>
+- 应用内位置：设置页 → **关于** → **GitHub**（可点击跳转，常量 `GITHUB_REPO_URL`）
+
+## 免责声明
+
+本项目用于设备树研究与个人设备修改。DTBO、显示时序、电池阈值和云控数据修改均可能影响设备启动或运行稳定性；请在了解恢复方式并备份的前提下自行评估后使用。
