@@ -1118,10 +1118,9 @@ private fun ChangelogDialog(state: AppState) {
                         if (mode == ChangelogMode.History) "更新日志" else "欢迎使用 ${Changelog.latest.version}",
                         style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary,
                     )
-                    Text(
-                        if (mode == ChangelogMode.History) "相较 0.1.0 的更新记录" else "${Changelog.latest.version} (${Changelog.latest.code}) · 相较 0.1.0",
-                        style = COUITheme.textStyles.bodyS, color = cs.labelSecondary,
-                    )
+                    if (mode == ChangelogMode.NewVersion) {
+                        Text("${Changelog.latest.version} (${Changelog.latest.code})", style = COUITheme.textStyles.bodyS, color = cs.labelSecondary)
+                    }
                 }
             }
             Spacer(Modifier.height(12.dp))
