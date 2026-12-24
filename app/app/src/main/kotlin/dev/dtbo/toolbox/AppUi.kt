@@ -13,8 +13,9 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
@@ -63,6 +64,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -185,13 +187,12 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
                         modifier = Modifier.fillMaxSize().padding(padding).layerBackdrop(navBackdrop)
                             .nestedScroll(scrollBehavior.nestedScrollConnection),
                         transitionSpec = {
-                            val direction = if (targetState > initialState) 1 else -1
-                            (fadeIn(tween(durationMillis = 220, delayMillis = 30))
-                                + slideInHorizontally(tween(durationMillis = 260, easing = FastOutSlowInEasing)) { width -> direction * (width / 16) })
-                                .togetherWith(
-                                    fadeOut(tween(durationMillis = 160))
-                                        + slideOutHorizontally(tween(durationMillis = 200, easing = FastOutSlowInEasing)) { width -> -direction * (width / 24) },
-                                )
+                            val exit = fadeOut(tween(durationMillis = 90, easing = FastOutSlowInEasing)) +
+                                scaleOut(targetScale = 0.98f, animationSpec = tween(durationMillis = 90, easing = FastOutSlowInEasing))
+                            val enter = fadeIn(tween(durationMillis = 210, delayMillis = 90, easing = FastOutSlowInEasing)) +
+                                slideInVertically(tween<IntOffset>(durationMillis = 260, delayMillis = 90, easing = FastOutSlowInEasing)) { height -> height / 110 } +
+                                scaleIn(initialScale = 0.985f, animationSpec = tween(durationMillis = 260, delayMillis = 90, easing = FastOutSlowInEasing))
+                            enter.togetherWith(exit)
                         },
                         label = "pageTransition",
                     ) { page ->
