@@ -1,7 +1,7 @@
 <!-- 发布前可按需补充 LICENSE 文件。 -->
 
 <p align="center">
-  <img src="docs/icon/ic_launcher_master_1024.png" width="104" alt="DTBO 工具箱图标" />
+  <img src="assets/ic_launcher_master_1024.png" width="104" alt="DTBO 工具箱图标" />
 </p>
 
 <h1 align="center">DTBO 工具箱</h1>
@@ -28,7 +28,7 @@
 
 ## 项目预览卡片
 
-![DTBO 工具箱预览卡片](docs/preview-card.png)
+![DTBO 工具箱预览卡片](assets/preview-card.png)
 
 <table>
   <tr>
@@ -112,7 +112,7 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 当前公开首版版本号为 **`0.1.0`（versionCode 1）**。
 
 - GitHub Releases：<https://github.com/qvq9999/dtbo-toolbox/releases>
-- 源码目录内的构建产物：`dist/DTBOToolbox-0.1.0-release.apk`
+- 本地构建输出：`dist/DTBOToolbox-0.1.0-release.apk`（构建后生成，未纳入 Git）
 - 当前 Release APK：27,823,004 字节，SHA-256 `73325B3AC77DBABF310A82A2E8031CD7C23F0D215F7AFCD11D53EE3EA1004F99`
 - 签名证书 SHA-256（V2）：`fc5fc9ad41782b6614e64a1a49f2ebae21717647f8a05d9fb3515b286f3f71ad`（使用项目 Release 密钥签名）
 
@@ -156,12 +156,11 @@ DTBO/
 ├── app/                      # Android 应用与 :core:dtbo 核心模块
 │   ├── app/src/main/         # Compose UI、AVB、刷写、LSPosed 入口与资源
 │   └── core/dtbo/            # 纯 Kotlin DTBO/FDT 解析与修改库
-├── analysis/                 # 测试用真实镜像夹具与语义 diff 脚本
-├── docs/                     # 设计与验证文档、图标、预览卡片
-├── dist/                     # 构建出的正式 APK
-├── references/               # 原始参考脚本、DTS 与样本资料
+├── assets/                   # README 图标与预览卡片
 └── README.md
 ```
+
+本地测试夹具、参考材料与预览生成脚本不纳入 GitHub 仓库。
 
 ## GitHub 仓库地址
 

@@ -24,3 +24,5 @@ analysis/
 references/
 dist/
 *.img
+docs/
+tools/
