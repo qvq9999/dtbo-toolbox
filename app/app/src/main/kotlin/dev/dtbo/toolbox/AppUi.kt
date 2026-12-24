@@ -6,23 +6,20 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.togetherWith
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,12 +56,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -182,26 +179,29 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
                 },
             ) { padding ->
                 Box(Modifier.fillMaxSize()) {
-                    AnimatedContent(
-                        targetState = tab,
+                    val pagerState = rememberPagerState(initialPage = tab, pageCount = { pages.size })
+                    LaunchedEffect(state.selectedTab) {
+                        if (pagerState.currentPage != state.selectedTab) pagerState.animateScrollToPage(state.selectedTab)
+                    }
+                    LaunchedEffect(pagerState) {
+                        snapshotFlow { pagerState.settledPage }.collect { page ->
+                            if (page != state.selectedTab) state.selectedTab = page
+                        }
+                    }
+                    HorizontalPager(
+                        state = pagerState,
                         modifier = Modifier.fillMaxSize().padding(padding).layerBackdrop(navBackdrop)
                             .nestedScroll(scrollBehavior.nestedScrollConnection),
-                        transitionSpec = {
-                            val exit = fadeOut(tween(durationMillis = 90, easing = FastOutSlowInEasing)) +
-                                scaleOut(targetScale = 0.98f, animationSpec = tween(durationMillis = 90, easing = FastOutSlowInEasing))
-                            val enter = fadeIn(tween(durationMillis = 210, delayMillis = 90, easing = FastOutSlowInEasing)) +
-                                slideInVertically(tween<IntOffset>(durationMillis = 260, delayMillis = 90, easing = FastOutSlowInEasing)) { height -> height / 110 } +
-                                scaleIn(initialScale = 0.985f, animationSpec = tween(durationMillis = 260, delayMillis = 90, easing = FastOutSlowInEasing))
-                            enter.togetherWith(exit)
-                        },
-                        label = "pageTransition",
+                        pageSpacing = 0.dp,
+                        beyondViewportPageCount = 0,
+                        userScrollEnabled = true,
                     ) { page ->
                         val pageScroll = state.scrollStateFor(page)
                         LaunchedEffect(pageScroll) {
                             snapshotFlow { pageScroll.value }.collect { state.pageScrollPositions[page] = it }
                         }
                         Column(
-                            modifier = Modifier.fillMaxSize().verticalScroll(pageScroll).padding(horizontal = 14.dp),
+                            modifier = Modifier.fillMaxSize().background(colors.backgroundWithCard).verticalScroll(pageScroll).padding(horizontal = 14.dp),
                         ) {
                             when (page) {
                                 0 -> OverviewPage(state, onPick = { picker.launch(arrayOf("*/*")) })
@@ -1071,10 +1071,11 @@ private fun UpdateDialog(state: AppState) {
             animationSpec = tween(220, easing = FastOutSlowInEasing),
             label = "updateDialogScale",
         )
-        Box(
-            modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)),
-            contentAlignment = Alignment.Center,
-        ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.42f))
+                    .pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent().changes.forEach { it.consume() } } } },
+            )
             Card(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp).graphicsLayer { scaleX = scale; scaleY = scale },
                 cornerRadius = 24.dp, insideMargin = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
@@ -1172,10 +1173,11 @@ private fun ChangelogDialog(state: AppState) {
             animationSpec = tween(220, easing = FastOutSlowInEasing),
             label = "changelogDialogScale",
         )
-        Box(
-            modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)),
-            contentAlignment = Alignment.Center,
-        ) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.42f))
+                    .pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent().changes.forEach { it.consume() } } } },
+            )
             Card(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).graphicsLayer { scaleX = scale; scaleY = scale },
                 cornerRadius = 14.dp, insideMargin = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
