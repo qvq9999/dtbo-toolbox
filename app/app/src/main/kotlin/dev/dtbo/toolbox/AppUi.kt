@@ -88,6 +88,7 @@ import io.github.suqi8.coui.kmp.icon.extended.Refresh
 import io.github.suqi8.coui.kmp.icon.extended.ScreenCapture
 import io.github.suqi8.coui.kmp.icon.extended.Settings
 import io.github.suqi8.coui.kmp.icon.extended.SettingsFill
+import io.github.suqi8.coui.kmp.overlay.OverlayDialog
 import io.github.suqi8.coui.kmp.icon.extended.Tune
 import io.github.suqi8.coui.kmp.icon.extended.UploadCloud
 import io.github.suqi8.coui.kmp.theme.COUITheme
@@ -866,6 +867,24 @@ private fun SettingsInfoRow(
 }
 
 @Composable
+private fun SettingsLinksRow(label: String, links: List<Pair<String, String>>) {
+    val cs = COUITheme.colorScheme
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, style = COUITheme.textStyles.bodyS, color = cs.labelSecondary, modifier = Modifier.width(76.dp))
+        Spacer(Modifier.width(8.dp))
+        val context = LocalContext.current
+        links.forEachIndexed { index, (name, url) ->
+            if (index > 0) Text("  ·  ", style = COUITheme.textStyles.bodyS, color = cs.labelSecondary)
+            Text(
+                name, style = COUITheme.textStyles.bodyS, color = cs.primary,
+                textDecoration = TextDecoration.Underline,
+                modifier = Modifier.clickable { openUrl(context, url) },
+            )
+        }
+    }
+}
+
+@Composable
 private fun SettingsPage(state: AppState, onPickFolder: () -> Unit) {
     val cs = COUITheme.colorScheme
     val context = LocalContext.current
@@ -929,10 +948,11 @@ private fun SettingsPage(state: AppState, onPickFolder: () -> Unit) {
     Spacer(Modifier.height(8.dp))
     FeatureCard(
         title = "关于",
-        subtitle = "项目信息、更新与镜像仓库",
+        subtitle = "项目信息 · 更新 · 开源仓库",
         icon = COUIIcons.Info, tint = AccentViolet,
     ) {
         SettingsInfoRow("项目", "DTBO 工具箱")
+        SettingsInfoRow("版本", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         val updateSummary = when (val us = state.updateState) {
             UpdateUiState.Idle -> "点击检查"
             UpdateUiState.Checking -> "检查中…"
@@ -941,18 +961,8 @@ private fun SettingsPage(state: AppState, onPickFolder: () -> Unit) {
             is UpdateUiState.Error -> "检查失败，点击重试"
         }
         SettingsInfoRow("检查更新", updateSummary, valueColor = if (state.updateState is UpdateUiState.Available) cs.primary else cs.labelSecondary, onClick = { state.checkUpdate(force = true) })
-        SettingsInfoRow("GitHub", GITHUB_REPO_URL, valueColor = cs.primary, onClick = {
-            runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_REPO_URL)))
-            }
-        })
-        SettingsInfoRow("Gitee", GITEE_REPO_URL, valueColor = cs.primary, onClick = {
-            runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GITEE_REPO_URL)))
-            }
-        })
+        SettingsLinksRow("开源仓库", listOf("GitHub" to GITHUB_REPO_URL, "Gitee" to GITEE_REPO_URL))
         SettingsInfoRow("适配机型", "真我 GT7 Pro（RMX5010）")
-        SettingsInfoRow("版本", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
     }
 }
 
@@ -986,45 +996,33 @@ private fun UpdateDialog(state: AppState) {
     val context = LocalContext.current
     val available = state.updateState as? UpdateUiState.Available
     val error = (state.updateState as? UpdateUiState.Error)?.takeIf { state.updateMessage != null }
-    if (available == null && error == null) return
     val release = available?.release
-    Box(
-        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f)).clickable { state.dismissUpdateDialog() },
-        contentAlignment = Alignment.Center,
+    OverlayDialog(
+        show = release != null || error != null,
+        title = if (release != null) "发现新版本 ${release.versionName}" else "检查更新失败",
+        summary = release?.let { "来源 ${it.source} · ${it.tag} · ${formatUpdateSize(it.sizeBytes)}" } ?: "",
+        onDismissRequest = { state.dismissUpdateDialog() },
     ) {
-        Card(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).clickable { },
-            cornerRadius = 22.dp, insideMargin = PaddingValues(20.dp),
-        ) {
-            Text(
-                if (release != null) "发现新版本 ${release.versionName}" else "检查更新失败",
-                style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary,
-            )
-            Spacer(Modifier.height(8.dp))
+        Column(Modifier.fillMaxWidth()) {
             if (release != null) {
-                Text(
-                    "来源 ${release.source} · ${release.tag} · ${formatUpdateSize(release.sizeBytes)}",
-                    style = COUITheme.textStyles.bodyS, color = cs.labelSecondary,
-                )
                 val notes = release.notes.trim().take(400)
                 if (notes.isNotBlank()) {
-                    Spacer(Modifier.height(10.dp))
                     Text(notes, style = COUITheme.textStyles.bodyS, color = cs.labelPrimary, maxLines = 6)
+                    Spacer(Modifier.height(10.dp))
                 }
                 val progress = state.updateProgress
                 if (progress != null) {
-                    Spacer(Modifier.height(12.dp))
                     Box(Modifier.fillMaxWidth().height(6.dp).background(cs.labelSecondary.copy(alpha = 0.25f), RoundedCornerShape(3.dp))) {
                         Box(Modifier.fillMaxWidth(progress / 100f).height(6.dp).background(cs.primary, RoundedCornerShape(3.dp)))
                     }
                     Text("下载并校验中 $progress%", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 4.dp))
+                    Spacer(Modifier.height(8.dp))
                 }
                 val msg = state.updateMessage
                 if (msg != null) {
-                    Spacer(Modifier.height(6.dp))
                     Text(msg, style = COUITheme.textStyles.bodyXS, color = cs.error)
+                    Spacer(Modifier.height(8.dp))
                 }
-                Spacer(Modifier.height(14.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val installUri = state.pendingInstallUri
                     when {
