@@ -145,52 +145,54 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
         else -> "保存位置 · 刷入 · 关于"
     }
     COUITheme(controller = controller) {
-        val colors = COUITheme.colorScheme
-        val scrollBehavior = COUIScrollBehavior()
-        val navBackdrop = rememberLayerBackdrop()
-        val pageScroll = state.scrollStateFor(tab)
-        LaunchedEffect(pageScroll) {
-            snapshotFlow { pageScroll.value }.collect { state.pageScrollPositions[tab] = it }
-        }
-        Scaffold(
-            containerColor = colors.backgroundWithCard,
-            topBar = {
-                TopAppBar(
-                    title = pages[tab].title, subtitle = subtitle, scrollBehavior = scrollBehavior, showDivider = false,
-                    expandedHeight = 112.dp, largeTitleFontSize = 30.sp, largeTitleBottomMargin = 8.dp,
-                    actions = {
-                        IconButton(onClick = { if (tab == 0) state.refreshDevice() else state.selectedTab = 0 }) {
-                            Icon(
-                                imageVector = if (tab == 0) COUIIcons.Refresh else COUIIcons.Home,
-                                contentDescription = if (tab == 0) "刷新" else "返回总览",
-                                tint = colors.labelPrimary,
-                            )
-                        }
-                    },
-                )
-            },
-        ) { padding ->
-            Box(Modifier.fillMaxSize()) {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(padding).layerBackdrop(navBackdrop)
-                        .nestedScroll(scrollBehavior.nestedScrollConnection).verticalScroll(pageScroll).padding(horizontal = 14.dp),
-                ) {
-                    when (tab) {
-                        0 -> OverviewPage(state, onPick = { picker.launch(arrayOf("*/*")) })
-                        1 -> ModifyPage(state)
-                        2 -> CloudPage(state)
-                        3 -> FlashPage(state, onPickFlash = { flashPicker.launch(arrayOf("application/octet-stream", "*/*")) })
-                        else -> SettingsPage(state, onPickFolder = { folderPicker.launch(null) })
-                    }
-                    Spacer(Modifier.height(122.dp))
-                }
-                LiquidNavBar(
-                    pages = pages, selected = tab, onSelect = { state.selectedTab = it }, backdrop = navBackdrop,
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                )
-                UpdateDialog(state)
-                ChangelogDialog(state)
+        Box(Modifier.fillMaxSize()) {
+            val colors = COUITheme.colorScheme
+            val scrollBehavior = COUIScrollBehavior()
+            val navBackdrop = rememberLayerBackdrop()
+            val pageScroll = state.scrollStateFor(tab)
+            LaunchedEffect(pageScroll) {
+                snapshotFlow { pageScroll.value }.collect { state.pageScrollPositions[tab] = it }
             }
+            Scaffold(
+                containerColor = colors.backgroundWithCard,
+                topBar = {
+                    TopAppBar(
+                        title = pages[tab].title, subtitle = subtitle, scrollBehavior = scrollBehavior, showDivider = false,
+                        expandedHeight = 112.dp, largeTitleFontSize = 30.sp, largeTitleBottomMargin = 8.dp,
+                        actions = {
+                            IconButton(onClick = { if (tab == 0) state.refreshDevice() else state.selectedTab = 0 }) {
+                                Icon(
+                                    imageVector = if (tab == 0) COUIIcons.Refresh else COUIIcons.Home,
+                                    contentDescription = if (tab == 0) "刷新" else "返回总览",
+                                    tint = colors.labelPrimary,
+                                )
+                            }
+                        },
+                    )
+                },
+            ) { padding ->
+                Box(Modifier.fillMaxSize()) {
+                    Column(
+                        modifier = Modifier.fillMaxSize().padding(padding).layerBackdrop(navBackdrop)
+                            .nestedScroll(scrollBehavior.nestedScrollConnection).verticalScroll(pageScroll).padding(horizontal = 14.dp),
+                    ) {
+                        when (tab) {
+                            0 -> OverviewPage(state, onPick = { picker.launch(arrayOf("*/*")) })
+                            1 -> ModifyPage(state)
+                            2 -> CloudPage(state)
+                            3 -> FlashPage(state, onPickFlash = { flashPicker.launch(arrayOf("application/octet-stream", "*/*")) })
+                            else -> SettingsPage(state, onPickFolder = { folderPicker.launch(null) })
+                        }
+                        Spacer(Modifier.height(122.dp))
+                    }
+                    LiquidNavBar(
+                        pages = pages, selected = tab, onSelect = { state.selectedTab = it }, backdrop = navBackdrop,
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+                }
+            }
+            UpdateDialog(state)
+            ChangelogDialog(state)
         }
     }
 }
@@ -1086,7 +1088,7 @@ private fun UpdateDialog(state: AppState) {
                     Text("暂无可用更新，当前已是最新版本。", style = COUITheme.textStyles.bodyS, color = cs.labelPrimary)
                     Spacer(Modifier.height(14.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ActionButton("查看发布页", modifier = Modifier.weight(1f), style = "soft", onClick = { openUrl(context, GITEE_REPO_URL + "/releases") })
+                        ActionButton("查看发布页", modifier = Modifier.weight(1f), style = "soft", onClick = { openUrl(context, GITHUB_REPO_URL + "/releases") })
                         ActionButton("关闭", modifier = Modifier.weight(1f), style = "primary", onClick = { state.dismissUpdateDialog() })
                     }
                 }
@@ -1117,13 +1119,13 @@ private fun ChangelogDialog(state: AppState) {
                         style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary,
                     )
                     Text(
-                        if (mode == ChangelogMode.History) "历史版本更新记录" else "${Changelog.latest.version} (${Changelog.latest.code}) · 相较 0.1.0",
+                        if (mode == ChangelogMode.History) "相较 0.1.0 的更新记录" else "${Changelog.latest.version} (${Changelog.latest.code}) · 相较 0.1.0",
                         style = COUITheme.textStyles.bodyS, color = cs.labelSecondary,
                     )
                 }
             }
             Spacer(Modifier.height(12.dp))
-            Column(Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState())) {
+            Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                 entries.forEachIndexed { index, rel ->
                     if (index > 0) Spacer(Modifier.height(14.dp))
                     Text("v${rel.version} (${rel.code}) · ${rel.date}", style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.SemiBold), color = cs.primary)
