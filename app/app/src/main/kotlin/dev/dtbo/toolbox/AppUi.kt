@@ -6,7 +6,18 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
@@ -44,6 +55,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -149,10 +161,6 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
             val colors = COUITheme.colorScheme
             val scrollBehavior = COUIScrollBehavior()
             val navBackdrop = rememberLayerBackdrop()
-            val pageScroll = state.scrollStateFor(tab)
-            LaunchedEffect(pageScroll) {
-                snapshotFlow { pageScroll.value }.collect { state.pageScrollPositions[tab] = it }
-            }
             Scaffold(
                 containerColor = colors.backgroundWithCard,
                 topBar = {
@@ -172,18 +180,37 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
                 },
             ) { padding ->
                 Box(Modifier.fillMaxSize()) {
-                    Column(
+                    AnimatedContent(
+                        targetState = tab,
                         modifier = Modifier.fillMaxSize().padding(padding).layerBackdrop(navBackdrop)
-                            .nestedScroll(scrollBehavior.nestedScrollConnection).verticalScroll(pageScroll).padding(horizontal = 14.dp),
-                    ) {
-                        when (tab) {
-                            0 -> OverviewPage(state, onPick = { picker.launch(arrayOf("*/*")) })
-                            1 -> ModifyPage(state)
-                            2 -> CloudPage(state)
-                            3 -> FlashPage(state, onPickFlash = { flashPicker.launch(arrayOf("application/octet-stream", "*/*")) })
-                            else -> SettingsPage(state, onPickFolder = { folderPicker.launch(null) })
+                            .nestedScroll(scrollBehavior.nestedScrollConnection),
+                        transitionSpec = {
+                            val direction = if (targetState > initialState) 1 else -1
+                            (fadeIn(tween(durationMillis = 220, delayMillis = 30))
+                                + slideInHorizontally(tween(durationMillis = 260, easing = FastOutSlowInEasing)) { width -> direction * (width / 16) })
+                                .togetherWith(
+                                    fadeOut(tween(durationMillis = 160))
+                                        + slideOutHorizontally(tween(durationMillis = 200, easing = FastOutSlowInEasing)) { width -> -direction * (width / 24) },
+                                )
+                        },
+                        label = "pageTransition",
+                    ) { page ->
+                        val pageScroll = state.scrollStateFor(page)
+                        LaunchedEffect(pageScroll) {
+                            snapshotFlow { pageScroll.value }.collect { state.pageScrollPositions[page] = it }
                         }
-                        Spacer(Modifier.height(122.dp))
+                        Column(
+                            modifier = Modifier.fillMaxSize().verticalScroll(pageScroll).padding(horizontal = 14.dp),
+                        ) {
+                            when (page) {
+                                0 -> OverviewPage(state, onPick = { picker.launch(arrayOf("*/*")) })
+                                1 -> ModifyPage(state)
+                                2 -> CloudPage(state)
+                                3 -> FlashPage(state, onPickFlash = { flashPicker.launch(arrayOf("application/octet-stream", "*/*")) })
+                                else -> SettingsPage(state, onPickFolder = { folderPicker.launch(null) })
+                            }
+                            Spacer(Modifier.height(122.dp))
+                        }
                     }
                     LiquidNavBar(
                         pages = pages, selected = tab, onSelect = { state.selectedTab = it }, backdrop = navBackdrop,
@@ -1002,6 +1029,12 @@ private fun formatUpdateSize(bytes: Long): String = when {
     else -> "大小未知"
 }
 
+private data class UpdateDialogPayload(
+    val release: UpdateChecker.ReleaseInfo?,
+    val error: String?,
+    val upToDate: Boolean,
+)
+
 @Composable
 private fun UpdateDialog(state: AppState) {
     val cs = COUITheme.colorScheme
@@ -1009,87 +1042,107 @@ private fun UpdateDialog(state: AppState) {
     val available = state.updateState as? UpdateUiState.Available
     val error = (state.updateState as? UpdateUiState.Error)?.takeIf { state.updateMessage != null }
     val upToDate = (state.updateState as? UpdateUiState.UpToDate)?.takeIf { it.manual }
-    val release = available?.release
-    if (state.changelogDialog != null || (release == null && error == null && upToDate == null)) return
-    val title = when {
-        release != null -> "发现新版本 ${release.versionName}"
-        error != null -> "检查更新失败"
-        else -> "已是最新版本"
+    val visible = state.changelogDialog == null && (available != null || error != null || upToDate != null)
+    val current = if (visible) UpdateDialogPayload(available?.release, error?.message, upToDate != null) else null
+    var cached by remember { mutableStateOf<UpdateDialogPayload?>(null) }
+    LaunchedEffect(visible, current?.release?.tag, current?.error, current?.upToDate) {
+        if (current != null) cached = current
     }
-    val subtitle = release?.let { "来源 ${it.source} · ${it.tag} · ${formatUpdateSize(it.sizeBytes)}" }
-        ?: if (upToDate != null) "当前版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})" else ""
-    Box(
-        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)).clickable { state.dismissUpdateDialog() },
-        contentAlignment = Alignment.Center,
+    val payload = current ?: cached
+    BackHandler(enabled = visible) { }
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(140)),
+        modifier = Modifier.fillMaxSize(),
     ) {
-        Card(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp).clickable { },
-            cornerRadius = 24.dp, insideMargin = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
+        val data = payload ?: return@AnimatedVisibility
+        val release = data.release
+        val title = when {
+            release != null -> "发现新版本 ${release.versionName}"
+            data.error != null -> "检查更新失败"
+            else -> "已是最新版本"
+        }
+        val subtitle = release?.let { "来源 ${it.source} · ${it.tag} · ${formatUpdateSize(it.sizeBytes)}" }
+            ?: if (data.upToDate) "当前版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})" else ""
+        val scale by animateFloatAsState(
+            targetValue = if (visible) 1f else 0.94f,
+            animationSpec = tween(220, easing = FastOutSlowInEasing),
+            label = "updateDialogScale",
+        )
+        Box(
+            modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)),
+            contentAlignment = Alignment.Center,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconBubble(if (release != null) COUIIcons.Refresh else COUIIcons.Info, if (release != null) cs.primary else AccentViolet)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(title, style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary, maxLines = 2)
-                    if (subtitle.isNotBlank()) Text(subtitle, style = COUITheme.textStyles.bodyS, color = cs.labelSecondary, maxLines = 2)
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            when {
-                release != null -> {
-                    val notes = release.notes.trim().take(400)
-                    if (notes.isNotBlank()) {
-                        Text(notes, style = COUITheme.textStyles.bodyS, color = cs.labelPrimary, maxLines = 6)
-                        Spacer(Modifier.height(10.dp))
-                    }
-                    val progress = state.updateProgress
-                    if (progress != null) {
-                        Box(Modifier.fillMaxWidth().height(6.dp).background(cs.labelSecondary.copy(alpha = 0.25f), RoundedCornerShape(3.dp))) {
-                            Box(Modifier.fillMaxWidth(progress / 100f).height(6.dp).background(cs.primary, RoundedCornerShape(3.dp)))
-                        }
-                        Text("下载并校验中 $progress%", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 4.dp))
-                        Spacer(Modifier.height(8.dp))
-                    }
-                    val msg = state.updateMessage
-                    if (msg != null) {
-                        Text(msg, style = COUITheme.textStyles.bodyXS, color = cs.error)
-                        Spacer(Modifier.height(8.dp))
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val installUri = state.pendingInstallUri
-                        when {
-                            installUri != null -> ActionButton("立即安装", modifier = Modifier.weight(1f), style = "primary", onClick = { requestInstall(context, installUri) })
-                            release.sha256 != null -> ActionButton(
-                                if (progress == null) "下载并校验" else "校验中…",
-                                modifier = Modifier.weight(1f), enabled = progress == null, style = "primary",
-                                onClick = { state.downloadUpdate(release) },
-                            )
-                            else -> ActionButton("前往下载", modifier = Modifier.weight(1f), style = "primary", onClick = { openUrl(context, release.releaseUrl) })
-                        }
-                        if (release.sha256 != null) {
-                            ActionButton("浏览器", modifier = Modifier.weight(1f), style = "soft", onClick = { openUrl(context, release.releaseUrl) })
-                        }
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ActionButton("忽略此版本", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdate(release.tag) })
-                        ActionButton("关闭", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdateDialog() })
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp).graphicsLayer { scaleX = scale; scaleY = scale },
+                cornerRadius = 24.dp, insideMargin = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconBubble(if (release != null) COUIIcons.Refresh else COUIIcons.Info, if (release != null) cs.primary else AccentViolet)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(title, style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary, maxLines = 2)
+                        if (subtitle.isNotBlank()) Text(subtitle, style = COUITheme.textStyles.bodyS, color = cs.labelSecondary, maxLines = 2)
                     }
                 }
-                error != null -> {
-                    Text(error.message, style = COUITheme.textStyles.bodyS, color = cs.error, maxLines = 4)
-                    Spacer(Modifier.height(14.dp))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ActionButton("重试", modifier = Modifier.weight(1f), style = "primary", onClick = { state.checkUpdate(force = true) })
-                        ActionButton("关闭", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdateDialog() })
+                Spacer(Modifier.height(14.dp))
+                when {
+                    release != null -> {
+                        val notes = release.notes.trim().take(400)
+                        if (notes.isNotBlank()) {
+                            Text(notes, style = COUITheme.textStyles.bodyS, color = cs.labelPrimary, maxLines = 6)
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        val progress = state.updateProgress
+                        if (progress != null) {
+                            Box(Modifier.fillMaxWidth().height(6.dp).background(cs.labelSecondary.copy(alpha = 0.25f), RoundedCornerShape(3.dp))) {
+                                Box(Modifier.fillMaxWidth(progress / 100f).height(6.dp).background(cs.primary, RoundedCornerShape(3.dp)))
+                            }
+                            Text("下载并校验中 $progress%", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 4.dp))
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        val msg = state.updateMessage
+                        if (msg != null) {
+                            Text(msg, style = COUITheme.textStyles.bodyXS, color = cs.error)
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val installUri = state.pendingInstallUri
+                            when {
+                                installUri != null -> ActionButton("立即安装", modifier = Modifier.weight(1f), style = "primary", onClick = { requestInstall(context, installUri) })
+                                release.sha256 != null -> ActionButton(
+                                    if (progress == null) "下载并校验" else "校验中…",
+                                    modifier = Modifier.weight(1f), enabled = progress == null, style = "primary",
+                                    onClick = { state.downloadUpdate(release) },
+                                )
+                                else -> ActionButton("前往下载", modifier = Modifier.weight(1f), style = "primary", onClick = { openUrl(context, release.releaseUrl) })
+                            }
+                            if (release.sha256 != null) {
+                                ActionButton("浏览器", modifier = Modifier.weight(1f), style = "soft", onClick = { openUrl(context, release.releaseUrl) })
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionButton("忽略此版本", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdate(release.tag) })
+                            ActionButton("关闭", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdateDialog() })
+                        }
                     }
-                }
-                else -> {
-                    Text("暂无可用更新，当前已是最新版本。", style = COUITheme.textStyles.bodyS, color = cs.labelPrimary)
-                    Spacer(Modifier.height(14.dp))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ActionButton("查看发布页", modifier = Modifier.weight(1f), style = "soft", onClick = { openUrl(context, GITHUB_REPO_URL + "/releases") })
-                        ActionButton("关闭", modifier = Modifier.weight(1f), style = "primary", onClick = { state.dismissUpdateDialog() })
+                    data.error != null -> {
+                        Text(data.error, style = COUITheme.textStyles.bodyS, color = cs.error, maxLines = 4)
+                        Spacer(Modifier.height(14.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionButton("重试", modifier = Modifier.weight(1f), style = "primary", onClick = { state.checkUpdate(force = true) })
+                            ActionButton("关闭", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdateDialog() })
+                        }
+                    }
+                    else -> {
+                        Text("暂无可用更新，当前已是最新版本。", style = COUITheme.textStyles.bodyS, color = cs.labelPrimary)
+                        Spacer(Modifier.height(14.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ActionButton("查看发布页", modifier = Modifier.weight(1f), style = "soft", onClick = { openUrl(context, GITHUB_REPO_URL + "/releases") })
+                            ActionButton("关闭", modifier = Modifier.weight(1f), style = "primary", onClick = { state.dismissUpdateDialog() })
+                        }
                     }
                 }
             }
@@ -1099,53 +1152,71 @@ private fun UpdateDialog(state: AppState) {
 
 @Composable
 private fun ChangelogDialog(state: AppState) {
-    val mode = state.changelogDialog ?: return
+    val mode = state.changelogDialog
+    val visible = mode != null
+    var cachedMode by remember { mutableStateOf<ChangelogMode?>(null) }
+    LaunchedEffect(mode) { if (mode != null) cachedMode = mode }
+    val shownMode = mode ?: cachedMode
     val cs = COUITheme.colorScheme
-    val entries = if (mode == ChangelogMode.History) Changelog.history else listOf(Changelog.latest)
-    Box(
-        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)).clickable { state.dismissChangelog() },
-        contentAlignment = Alignment.Center,
+    BackHandler(enabled = visible) { }
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(140)),
+        modifier = Modifier.fillMaxSize(),
     ) {
-        Card(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).clickable { },
-            cornerRadius = 14.dp, insideMargin = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
+        val currentMode = shownMode ?: return@AnimatedVisibility
+        val scale by animateFloatAsState(
+            targetValue = if (visible) 1f else 0.94f,
+            animationSpec = tween(220, easing = FastOutSlowInEasing),
+            label = "changelogDialogScale",
+        )
+        Box(
+            modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)),
+            contentAlignment = Alignment.Center,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconBubble(COUIIcons.Info, AccentViolet)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        if (mode == ChangelogMode.History) "更新日志" else "欢迎使用 ${Changelog.latest.version}",
-                        style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary,
-                    )
-                    if (mode == ChangelogMode.NewVersion) {
-                        Text("${Changelog.latest.version} (${Changelog.latest.code})", style = COUITheme.textStyles.bodyS, color = cs.labelSecondary)
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-                entries.forEachIndexed { index, rel ->
-                    if (index > 0) Spacer(Modifier.height(14.dp))
-                    Text("v${rel.version} (${rel.code}) · ${rel.date}", style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.SemiBold), color = cs.primary)
-                    if (rel.features.isNotEmpty()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text("新功能", style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.Medium), color = cs.labelPrimary)
-                        for (line in rel.features) {
-                            Text("· $line", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 3.dp))
-                        }
-                    }
-                    if (rel.optimizations.isNotEmpty()) {
-                        Spacer(Modifier.height(8.dp))
-                        Text("优化", style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.Medium), color = cs.labelPrimary)
-                        for (line in rel.optimizations) {
-                            Text("· $line", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 3.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).graphicsLayer { scaleX = scale; scaleY = scale },
+                cornerRadius = 14.dp, insideMargin = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconBubble(COUIIcons.Info, AccentViolet)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (currentMode == ChangelogMode.History) "更新日志" else "欢迎使用 ${Changelog.latest.version}",
+                            style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary,
+                        )
+                        if (currentMode == ChangelogMode.NewVersion) {
+                            Text("${Changelog.latest.version} (${Changelog.latest.code})", style = COUITheme.textStyles.bodyS, color = cs.labelSecondary)
                         }
                     }
                 }
+                Spacer(Modifier.height(12.dp))
+                val entries = if (currentMode == ChangelogMode.History) Changelog.history else listOf(Changelog.latest)
+                Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    entries.forEachIndexed { index, rel ->
+                        if (index > 0) Spacer(Modifier.height(14.dp))
+                        Text("v${rel.version} (${rel.code}) · ${rel.date}", style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.SemiBold), color = cs.primary)
+                        if (rel.features.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text("新功能", style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.Medium), color = cs.labelPrimary)
+                            for (line in rel.features) {
+                                Text("· $line", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 3.dp))
+                            }
+                        }
+                        if (rel.optimizations.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text("优化", style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.Medium), color = cs.labelPrimary)
+                            for (line in rel.optimizations) {
+                                Text("· $line", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 3.dp))
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                ActionButton("知道了", modifier = Modifier.fillMaxWidth(), style = "primary", onClick = { state.dismissChangelog() })
             }
-            Spacer(Modifier.height(14.dp))
-            ActionButton("知道了", modifier = Modifier.fillMaxWidth(), style = "primary", onClick = { state.dismissChangelog() })
         }
     }
 }

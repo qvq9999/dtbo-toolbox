@@ -125,6 +125,8 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 - **缓存管理**：清理解包/打包缓存、旧会话镜像副本和 AVB 临时文件，保留当前正在使用的会话镜像。
 - **关于**：紧凑展示项目、版本、适配机型、可点击的 `GitHub` / `Gitee` 短链接，底部为「更新日志」与「检查更新」两枚 COUI 按钮。新版本首次打开展示一次居中的更新日志弹窗（相较 0.1.0 的新功能与优化项），之后仅从设置页查看历史日志；应用内检查更新以 Gitee 优先、GitHub 兜底，下载后校验 SHA-256（发布提供时）与 APK 签名证书，确认后由用户手动安装，不自动刷写分区。
 
+- **页面过渡与弹窗动效**：底部导航切换使用方向感知的横向滑入淡出过渡（各页保留独立滚动位置）；更新与更新日志弹窗打开/关闭带淡入缩放动画，点击空白处或按返回键不会关闭，仅通过弹窗内按钮关闭。
+
 ## 技术栈与实现要点
 
 | 模块 | 实现 |
@@ -151,7 +153,7 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 - GitHub Releases：<https://github.com/qvq9999/dtbo-toolbox/releases>
 - Gitee 镜像：<https://gitee.com/qvq9999/dtbo-toolbox/>（国内下载更快，Release 与 GitHub 保持同一 APK）
 - 本地构建输出：`dist/DTBOToolbox-0.2.0-release.apk`（构建后生成，未纳入 Git）
-- 当前 Release APK：27,856,448 字节，SHA-256 `9957C1B61EA04CFCAEBBAD1B92A0008369B7DEB1C2DFECBFAE87407D7AF16B3`
+- 当前 Release APK：27,856,448 字节，SHA-256 `43A1DBE040E947721F64B363B443CB623816E23858102BD1FD575981215F6DC1`
 - 签名证书 SHA-256（V2）：`fc5fc9ad41782b6614e64a1a49f2ebae21717647f8a05d9fb3515b286f3f71ad`（使用项目 Release 密钥签名）
 
 > 早期内部开发版曾使用过更高的 versionCode；从内部开发包覆盖安装公开版时，如系统提示降级安装，请先卸载旧开发包或备份后使用允许降级的安装方式。
