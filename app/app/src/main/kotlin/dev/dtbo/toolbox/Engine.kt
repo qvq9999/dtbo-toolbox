@@ -5,6 +5,8 @@ import dev.dtbo.core.AvbFooter
 import dev.dtbo.core.Change
 import dev.dtbo.core.DtboImage
 import dev.dtbo.core.FdtBlob
+import dev.dtbo.core.FastChargeConfig
+import dev.dtbo.core.FastChargeEditor
 import dev.dtbo.core.HmbirdPatcher
 import dev.dtbo.core.HmbirdScan
 import dev.dtbo.core.PowerEditor
@@ -215,6 +217,7 @@ object Engine {
     fun buildPlan(
         base: LoadedImage, entryIndex: Int, hmbirdOn: Boolean,
         shutdownTargetMv: Int?, refreshTargetHz: Int, panelName: String?, batteryType: String? = null,
+        fastCharge: FastChargeConfig? = null,
     ): PatchPlan {
         if (entryIndex !in base.image.entries.indices) throw PlanException("条目序号越界")
         val blob = FdtBlob.parse(base.image.entries[entryIndex].dtBytes)
@@ -225,23 +228,17 @@ object Engine {
             hmbirdScan = HmbirdPatcher.apply(blob, changes)
             if (!hmbirdScan.applied && !hmbirdScan.alreadyPresent) notes.add(hmbirdScan.message)
         }
+        if (fastCharge != null && fastCharge.isTouched) {
+            FastChargeEditor.apply(blob, fastCharge, changes)
+        }
         if (shutdownTargetMv != null) {
-            if (batteryType != null) {
-                val templates = base.image.entries.indices.filter { it != entryIndex }.mapNotNull { idx ->
-                    runCatching { FdtBlob.parse(base.image.entries[idx].dtBytes) }.getOrNull()
-                }
-                val result = PowerEditor.ensureRuntimeProfile(
-                    blob, batteryType, templates, setOf("oplus,comm", "oplus,mms_gauge"), changes,
-                )
-                for (path in result.unresolved) {
-                    notes.add("运行时电池配置 $batteryType 未覆盖 $path，且条目中无模板；该项可能不生效")
-                }
-            }
+            // Product placement: default charger nodes plus existing runtime profile deep_uv;
+            // do not synthesize whole sibling profile clones into parent nodes here.
             PowerEditor.setShutdownVoltage(blob, shutdownTargetMv, changes, batteryType)
         }
-        if (refreshTargetHz > 120) {
+        if (refreshTargetHz != 0) {
             val n = DisplayEditor.overclock(blob, panelName, refreshTargetHz, changes, autoDiscover = true)
-            if (n == 0) notes.add("所选条目的显示节点不在已验证的实验超频列表")
+            if (n == 0) notes.add("屏幕超频仅适配 AB849 P1 A0022 成品面板，当前条目未命中")
         }
 
         val newEntries = base.image.entries.map { it.copy(custom = it.custom.copyOf(), dtBytes = it.dtBytes.copyOf()) }.toMutableList()

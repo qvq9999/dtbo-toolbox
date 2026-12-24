@@ -93,80 +93,13 @@ object HmbirdPatcher {
 // ---------------------------------------------------------------------------------------------
 
 data class NamedU32(val path: String, val name: String, val value: Long)
-data class ProfileOverlayResult(
-    val inserted: List<String>, val unresolved: List<String>,
-)
 
 object PowerEditor {
     const val SHUTDOWN_MIN_MV = 2800
     const val SHUTDOWN_MAX_MV = 3060
+    const val PRODUCT_TARGET_MV = 2800
     val SHUTDOWN_PROPS = listOf("oplus_spec,vbat_uv_thr_mv", "oplus_spec,vbat_charging_uv_thr_mv", "oplus,chg_shutdown_max_mv")
     private val DEEP_DISCHARGE_UV_PROPS = setOf("deep_spec,uv_thr")
-    private val PROFILE_PARENTS = setOf("oplus,wired", "oplus,comm", "oplus,ufcs_charge", "oplus,pps_charge", "oplus,mms_gauge")
-
-    private fun findNode(root: FdtNode, path: String): FdtNode? {
-        var n = root
-        for (part in path.split('/')) {
-            if (part.isEmpty()) continue
-            n = n.child(part) ?: return null
-        }
-        return n
-    }
-
-    private fun copyProfile(src: FdtNode, skipProps: Set<String>): FdtNode {
-        val dst = FdtNode(src.name)
-        for (p in src.props) if (p.name !in skipProps) dst.props.add(FdtProperty(p.name, p.value.copyOf()))
-        for (c in src.children) dst.children.add(copyProfile(c, emptySet()))
-        return dst
-    }
-
-    private fun localFixupProps(template: FdtBlob, path: String, profile: String): Set<String> {
-        var n = template.root.child("__local_fixups__") ?: return emptySet()
-        for (part in path.split('/')) {
-            if (part.isEmpty()) continue
-            n = n.child(part) ?: return emptySet()
-        }
-        return n.child(profile)?.props?.map { it.name }?.toSet() ?: emptySet()
-    }
-
-    /**
-     * A DTBO entry can be authored for one battery profile while the running gauge reports another.
-     * Profile-specific properties in the missing overlay child then keep the base DTB's original
-     * values, even though parent/default properties in the entry were edited. Before changing the
-     * shutdown threshold, add a complete runtime-profile override cloned from a sibling entry that
-     * ships that exact profile. Phandle properties listed in __local_fixups__ are omitted: they
-     * would need relocation entries in the destination overlay, and the base node's already-relocated
-     * value stays in effect.
-     */
-    fun ensureRuntimeProfile(
-        blob: FdtBlob, batteryType: String?, templates: List<FdtBlob>, parents: Set<String>,
-        changes: MutableList<Change>,
-    ): ProfileOverlayResult {
-        val profile = batteryType?.trim().orEmpty()
-        if (profile.isEmpty() || !Regex("^[A-Za-z0-9_,.+-]+$").matches(profile)) return ProfileOverlayResult(emptyList(), emptyList())
-        val inserted = ArrayList<String>()
-        val unresolved = ArrayList<String>()
-        for ((path, node) in blob.root.walk()) {
-            if (node.name !in PROFILE_PARENTS || node.name !in parents) continue
-            if (node.children.none { it.name.startsWith("silicon_p_") }) continue
-            if (node.child(profile) != null) continue
-            var done = false
-            for (template in templates) {
-                val parent = findNode(template.root, path) ?: continue
-                val source = parent.child(profile) ?: continue
-                val skip = localFixupProps(template, path, profile)
-                val clone = copyProfile(source, skip)
-                if (clone.props.isEmpty()) continue
-                node.children.add(clone)
-                changes.add(Change("运行时配置", "$path/$profile", "profile override", "(条目未包含)", "补齐 ${clone.props.size} 项属性"))
-                inserted.add(path)
-                done = true
-                break
-            }
-            if (!done) unresolved.add(path)
-        }
-        return ProfileOverlayResult(inserted, unresolved)
-    }
 
     fun thresholds(blob: FdtBlob): List<NamedU32> =
         blob.root.walk().flatMap { (path, node) ->

@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.ScrollState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -16,6 +17,8 @@ import androidx.compose.runtime.setValue
 import dev.dtbo.core.Change
 import dev.dtbo.core.DisplayEditor
 import dev.dtbo.core.DtboCompatibility
+import dev.dtbo.core.FastChargeConfig
+import dev.dtbo.core.FastChargeEditor
 import dev.dtbo.core.HmbirdScan
 import dev.dtbo.core.NamedU32
 import dev.dtbo.core.PowerEditor
@@ -45,9 +48,18 @@ private data class EntryDerived(
     val thresholds: List<NamedU32>,
     val hmbirdScan: HmbirdScan?,
     val refreshSupport: DisplayEditor.RefreshSupport,
+    val fastChargeSupported: Boolean,
 )
 
 data class LogEntry(val text: String, val isError: Boolean = false)
+
+sealed class UpdateUiState {
+    object Idle : UpdateUiState()
+    object Checking : UpdateUiState()
+    object UpToDate : UpdateUiState()
+    data class Available(val release: UpdateChecker.ReleaseInfo) : UpdateUiState()
+    data class Error(val message: String) : UpdateUiState()
+}
 
 class AppState(val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -86,7 +98,13 @@ class AppState(val context: Context) {
     var hmbirdOn by mutableStateOf(false)
     var shutdownTarget by mutableStateOf(3000)
     private var shutdownTouched by mutableStateOf(false)
-    var refreshTargetHz by mutableStateOf(120)
+    val shutdownBaseMv: Int get() = shutdownBaseline
+    val shutdownIsTouched: Boolean get() = shutdownTouched
+    var refreshTargetHz by mutableStateOf(0)
+    var fastChargeConfig by mutableStateOf(FastChargeConfig())
+        private set
+    var fastChargeSupported by mutableStateOf(false)
+        private set
     var refreshSupport by mutableStateOf(DisplayEditor.RefreshSupport(null, false, false, false))
     var hmbirdScan by mutableStateOf<HmbirdScan?>(null)
     var thresholds by mutableStateOf<List<NamedU32>>(emptyList())
@@ -94,6 +112,15 @@ class AppState(val context: Context) {
     var planError by mutableStateOf<String?>(null)
     var changes by mutableStateOf<List<Change>>(emptyList())
     var notes by mutableStateOf<List<String>>(emptyList())
+    var updateState by mutableStateOf<UpdateUiState>(UpdateUiState.Idle)
+        private set
+    var updateProgress by mutableStateOf<Int?>(null)
+        private set
+    var updateMessage by mutableStateOf<String?>(null)
+        private set
+    var pendingInstallUri by mutableStateOf<Uri?>(null)
+        private set
+    private val updatePrefs = context.getSharedPreferences("dtbo_settings", Context.MODE_PRIVATE)
     val logs = mutableStateListOf<LogEntry>()
 
     // AVB signing + current-slot flashing
@@ -220,6 +247,7 @@ class AppState(val context: Context) {
             return
         }
         initialized = true
+        checkUpdate(force = false)
         refreshSettingsInfo()
         io {
             status = "正在检测设备…"
@@ -375,6 +403,8 @@ class AppState(val context: Context) {
         outState.putInt(KEY_BUNDLE_SHUTDOWN, shutdownTarget)
         outState.putBoolean(KEY_BUNDLE_SHUTDOWN_TOUCHED, shutdownTouched)
         outState.putInt(KEY_BUNDLE_REFRESH, refreshTargetHz)
+        outState.putString(KEY_BUNDLE_FAST_VALUES, fastChargeConfig.values.entries.joinToString(",") { "${it.key}:${it.value}" })
+        outState.putString(KEY_BUNDLE_FAST_TOGGLES, fastChargeConfig.toggles.filterValues { it }.keys.joinToString(","))
     }
 
     private suspend fun restoreSavedSession(saved: Bundle): Boolean {
@@ -410,6 +440,8 @@ class AppState(val context: Context) {
         thresholds = emptyList()
         hmbirdScan = null
         refreshSupport = DisplayEditor.RefreshSupport(null, false, false, false)
+        fastChargeSupported = false
+        fastChargeConfig = FastChargeConfig()
         avbInfo = null
         invalidateSignedArtifacts()
         image = loaded
@@ -436,16 +468,19 @@ class AppState(val context: Context) {
         val derived = withContext(Dispatchers.IO) {
             val blob = Engine.inspectEntry(img, idx)
             EntryDerived(
-                thresholds = Engine.thresholds(blob),
-                hmbirdScan = Engine.hmbirdScan(blob),
-                refreshSupport = Engine.refreshSupport(blob, panelName),
-            )
+            thresholds = Engine.thresholds(blob),
+            hmbirdScan = Engine.hmbirdScan(blob),
+            refreshSupport = Engine.refreshSupport(blob, panelName),
+            fastChargeSupported = FastChargeEditor.isLayoutSupported(blob),
+        )
         }
         thresholds = derived.thresholds
         hmbirdScan = derived.hmbirdScan
         refreshSupport = derived.refreshSupport
         hmbirdOn = false
-        refreshTargetHz = 120
+        refreshTargetHz = 0
+        fastChargeConfig = FastChargeConfig()
+        fastChargeSupported = derived.fastChargeSupported
         // Prefer the threshold the running charger actually exposes. An overlay entry may only
         // contain another battery profile, while the base DTB's matching profile stays active.
         val originalShutdown = device.runtimeVbatUvMv
@@ -462,7 +497,16 @@ class AppState(val context: Context) {
                 .coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
             shutdownTouched = restored.getBoolean(KEY_BUNDLE_SHUTDOWN_TOUCHED, shutdownTarget != shutdownBaseline)
             val canOc = refreshSupport.found && refreshSupport.has120 && refreshSupport.whitelisted
-            refreshTargetHz = restored.getInt(KEY_BUNDLE_REFRESH, 120).takeIf { it == 144 && canOc } ?: 120
+            refreshTargetHz = restored.getInt(KEY_BUNDLE_REFRESH, 0).takeIf { it in setOf(120, 144, 165, 175) && canOc }?.takeIf { it != 120 } ?: 0
+            val rawValues = HashMap<String, Int>()
+            for (part in restored.getString(KEY_BUNDLE_FAST_VALUES, "").orEmpty().split(',')) {
+                val kv = part.split(':')
+                val v = kv.getOrNull(1)?.toIntOrNull()
+                if (kv.size == 2 && v != null && FastChargeEditor.isValidControlLevel(kv[0], v)) rawValues[kv[0]] = v
+            }
+            val rawToggles = restored.getString(KEY_BUNDLE_FAST_TOGGLES, "").orEmpty()
+                .split(',').filter { FastChargeEditor.isValidToggle(it) }.associateWith { true }
+            fastChargeConfig = FastChargeConfig(rawValues, rawToggles)
         }
         resetWriteConfirmations()
         val recognizedPanels = refreshSupport.profiles.joinToString("/").ifEmpty { device.panelName ?: "-" }
@@ -494,11 +538,12 @@ class AppState(val context: Context) {
         val refresh = refreshTargetHz
         val panel = device.panelName
         val battery = device.batteryType
+        val fastCharge = fastChargeConfig
         planning = true
         planJob = scope.launch {
             try {
                 val p = withContext(Dispatchers.IO) {
-                    Engine.buildPlan(img, entry, hmbird, shutdown, refresh, panel, battery)
+                    Engine.buildPlan(img, entry, hmbird, shutdown, refresh, panel, battery, fastCharge)
                 }
                 if (version != planVersion || image !== img) return@launch
                 plan = p
@@ -528,7 +573,99 @@ class AppState(val context: Context) {
         shutdownTouched = shutdownTarget != shutdownBaseline
         schedulePlan()
     }
-    fun updateRefreshTarget(hz: Int) { if (busy) return; refreshTargetHz = if (hz == 144) 144 else 120; schedulePlan() }
+    fun updateRefreshTarget(hz: Int) {
+        if (busy || hz !in setOf(0, 120, 144, 165, 175)) return
+        refreshTargetHz = if (hz == 120) 0 else hz
+        schedulePlan()
+    }
+    fun setFastChargeLevel(id: String, level: Int) {
+        if (busy || !FastChargeEditor.isValidControlLevel(id, level)) return
+        val next = fastChargeConfig.values.toMutableMap()
+        if (level == 0) next.remove(id) else next[id] = level
+        fastChargeConfig = fastChargeConfig.copy(values = next)
+        schedulePlan()
+    }
+    fun setFastChargeToggle(id: String, on: Boolean) {
+        if (busy || !FastChargeEditor.isValidToggle(id)) return
+        val next = fastChargeConfig.toggles.toMutableMap()
+        if (on) next[id] = true else next.remove(id)
+        fastChargeConfig = fastChargeConfig.copy(toggles = next)
+        schedulePlan()
+    }
+    fun resetFastCharge() {
+        if (busy) return
+        fastChargeConfig = FastChargeConfig()
+        schedulePlan()
+    }
+
+    fun checkUpdate(force: Boolean = false) {
+        if (updateState is UpdateUiState.Checking) return
+        val now = System.currentTimeMillis()
+        val last = updatePrefs.getLong(KEY_UPDATE_LAST_CHECK, 0L)
+        if (!force && now - last < 24L * 60 * 60 * 1000) return
+        updateState = UpdateUiState.Checking
+        updateMessage = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                val release = UpdateChecker.latest(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
+                updatePrefs.edit().putLong(KEY_UPDATE_LAST_CHECK, System.currentTimeMillis()).apply()
+                val ignored = updatePrefs.getString(KEY_UPDATE_IGNORED_TAG, null)
+                updateState = when {
+                    release == null -> {
+                        if (force) updateMessage = "已是最新版本"
+                        UpdateUiState.UpToDate
+                    }
+                    release.tag == ignored -> UpdateUiState.UpToDate
+                    else -> UpdateUiState.Available(release)
+                }
+            } catch (e: Exception) {
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                updateState = UpdateUiState.Error(msg)
+                if (force) updateMessage = "检查更新失败：$msg"
+            }
+        }
+    }
+
+    fun dismissUpdate(tag: String) {
+        updatePrefs.edit().putString(KEY_UPDATE_IGNORED_TAG, tag).apply()
+        updateState = UpdateUiState.UpToDate
+        updateMessage = null
+    }
+
+    fun dismissUpdateDialog() {
+        if (updateState !is UpdateUiState.Checking) updateState = UpdateUiState.Idle
+        updateMessage = null
+    }
+
+    fun downloadUpdate(release: UpdateChecker.ReleaseInfo) {
+        if (updateProgress != null) return
+        updateProgress = 0
+        updateMessage = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                val bytes = UpdateChecker.download(context, release) { pct -> updateProgress = pct }
+                val dir = File(context.cacheDir, "update").apply { mkdirs() }
+                val apkName = release.apkName.ifBlank { "DTBOToolbox-${release.versionName}-release.apk" }
+                val target = File(dir, "DTBOToolbox-${release.versionName}-release.apk")
+                target.writeBytes(bytes)
+                ExportStorage.save(context, apkName, bytes, ExportLocation())
+                pendingInstallUri = FileProvider.getUriForFile(
+                    context, "${context.packageName}.fileprovider", target,
+                )
+                updateMessage = "已保存并校验，可点击安装"
+            } catch (e: Exception) {
+                updateMessage = "更新下载失败：${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                updateProgress = null
+            }
+        }
+    }
+
+    fun clearPendingInstall() {
+        pendingInstallUri = null
+        updateProgress = null
+        updateMessage = null
+    }
 
     // ---- Settings ---------------------------------------------------------------------------
 
@@ -968,6 +1105,10 @@ class AppState(val context: Context) {
         const val KEY_BUNDLE_SHUTDOWN = "dtbo_session_shutdown"
         const val KEY_BUNDLE_SHUTDOWN_TOUCHED = "dtbo_session_shutdown_touched"
         const val KEY_BUNDLE_REFRESH = "dtbo_session_refresh"
+        const val KEY_BUNDLE_FAST_VALUES = "dtbo_session_fast_values"
+        const val KEY_BUNDLE_FAST_TOGGLES = "dtbo_session_fast_toggles"
+        const val KEY_UPDATE_LAST_CHECK = "update_last_check_ms"
+        const val KEY_UPDATE_IGNORED_TAG = "update_ignored_tag"
         const val KEY_BUNDLE_TAB = "dtbo_session_tab"
         const val KEY_BUNDLE_SCROLL = "dtbo_session_scroll_"
         const val PAGE_COUNT = 5

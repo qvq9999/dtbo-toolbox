@@ -1,8 +1,11 @@
 package dev.dtbo.toolbox
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ScrollState
@@ -28,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -49,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import dev.dtbo.core.Change
+import dev.dtbo.core.FastChargeEditor
 import dev.dtbo.core.PowerEditor
 import kotlinx.coroutines.flow.collect
 import io.github.suqi8.coui.kmp.basic.BasicComponent
@@ -95,6 +100,7 @@ import kotlin.math.roundToInt
 internal data class PageSpec(val label: String, val title: String, val icon: ImageVector, val selectedIcon: ImageVector)
 
 internal const val GITHUB_REPO_URL = "https://github.com/qvq9999/dtbo-toolbox"
+internal const val GITEE_REPO_URL = "https://gitee.com/qvq9999/dtbo-toolbox"
 
 private val BrandTeal = Color(0xFF0E9F8A)
 private val BrandTealLight = Color(0xFF2DD4BF)
@@ -180,6 +186,7 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
                     pages = pages, selected = tab, onSelect = { state.selectedTab = it }, backdrop = navBackdrop,
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
+                UpdateDialog(state)
             }
         }
     }
@@ -298,15 +305,31 @@ private fun EmptyStateCard(icon: ImageVector, title: String, message: String, ti
 }
 
 @Composable
-private fun LabelSlider(
-    label: String, valueText: String, value: Float, range: ClosedFloatingPointRange<Float>, steps: Int,
-    enabled: Boolean, onChange: (Int) -> Unit,
+private fun DiscreteLevelSlider(
+    id: Any, label: String, value: Int, levelCount: Int, enabled: Boolean,
+    valueText: (Int) -> String, onCommit: (Int) -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        Text(label, style = COUITheme.textStyles.bodyM, color = COUITheme.colorScheme.labelPrimary, modifier = Modifier.weight(1f))
-        Text(valueText, style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.Medium), color = COUITheme.colorScheme.primary)
+    key(id) {
+        var draft by remember(value) { mutableStateOf<Int?>(null) }
+        val shown = draft ?: value
+        val maxLevel = levelCount - 1
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = COUITheme.textStyles.bodyM, color = COUITheme.colorScheme.labelPrimary, modifier = Modifier.weight(1f))
+            Text(valueText(shown), style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.Medium), color = COUITheme.colorScheme.primary)
+        }
+        Slider(
+            value = shown.toFloat(),
+            onValueChange = { draft = it.roundToInt().coerceIn(0, maxLevel) },
+            onValueChangeFinished = {
+                draft?.let { final -> if (final != value) onCommit(final) }
+                draft = null
+            },
+            valueRange = 0f..maxLevel.toFloat(),
+            steps = levelCount - 2,
+            enabled = enabled,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
-    Slider(value = value, onValueChange = { onChange(it.roundToInt()) }, valueRange = range, steps = steps, enabled = enabled, modifier = Modifier.fillMaxWidth())
 }
 
 private fun shortHash(hash: String): String = if (hash.length <= 20) hash else hash.take(10) + "…" + hash.takeLast(8)
@@ -398,14 +421,24 @@ private fun OverviewPage(state: AppState, onPick: () -> Unit) {
 
 private fun friendlyName(c: Change): String {
     val leaf = c.path.substringAfterLast('/')
+    if (c.property.startsWith("level:")) {
+        val id = c.property.removePrefix("level:")
+        return FastChargeEditor.controls.firstOrNull { it.id == id }?.label ?: "快充档位"
+    }
+    if (c.property.startsWith("struct:")) {
+        val id = c.property.removePrefix("struct:")
+        return FastChargeEditor.toggleLabel(id) ?: "配套结构项"
+    }
     return when {
         c.module == "风驰" -> "风驰类型节点"
-        c.property == "profile override" -> "运行时电池配置 ${c.path.substringAfterLast('/')}"
         c.property == "oplus_spec,vbat_uv_thr_mv" -> "欠压 / 关机阈值"
         c.property == "oplus_spec,vbat_charging_uv_thr_mv" -> "充电欠压阈值"
         c.property == "oplus,chg_shutdown_max_mv" -> "关机上限电压"
         c.property == "deep_spec,uv_thr" -> "深度放电保护阈值"
         c.module == "屏幕超频" && c.property == "cell-index" -> "档位索引"
+        c.property == "product_timing_set" -> "扩展时序档位"
+        c.module == "屏幕超频" && c.property == "oplus,panel_backlight_check_disable" -> "背光检查开关"
+        c.module == "快充" -> FastChargeEditor.friendlyProperty(c.property)
         c.module == "屏幕超频" -> when {
             c.property.endsWith("framerate") -> "最高刷新率"
             c.property.endsWith("clockrate") -> "面板像素时钟"
@@ -454,14 +487,75 @@ private fun ModifyPage(state: AppState) {
 
     Spacer(Modifier.height(8.dp))
     val shownVbatUv = state.device.runtimeVbatUvMv ?: state.thresholds.firstOrNull { it.name == "oplus_spec,vbat_uv_thr_mv" }?.value?.toInt()
-    FeatureCard(title = "关机阈值", subtitle = "${PowerEditor.SHUTDOWN_MIN_MV}–${PowerEditor.SHUTDOWN_MAX_MV} mV 双向修改 · 运行截止 ${shownVbatUv ?: "-"} mV", icon = COUIIcons.Lock, tint = cs.primary) {
-        LabelSlider("关机阈值", "${state.shutdownTarget} mV", state.shutdownTarget.toFloat(), PowerEditor.SHUTDOWN_MIN_MV.toFloat()..PowerEditor.SHUTDOWN_MAX_MV.toFloat(), 25, !state.busy) { state.updateShutdownTarget(it) }
+    val shutdownLowEnd = PowerEditor.PRODUCT_TARGET_MV
+    val shutdownBase = state.shutdownBaseMv
+    val shutdownSpan = shutdownLowEnd - shutdownBase
+    val levelMax = FastChargeEditor.LEVEL_COUNT - 1
+    fun shutdownTargetForLevel(level: Int): Int =
+        if (shutdownSpan == 0) shutdownLowEnd
+        else Math.round(shutdownBase + shutdownSpan.toDouble() * level / levelMax).toInt()
+            .coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
+    fun shutdownLevelForTarget(): Int = if (!state.shutdownIsTouched || shutdownSpan == 0) 0
+        else Math.round((state.shutdownTarget - shutdownBase).toDouble() / shutdownSpan * levelMax)
+            .toInt().coerceIn(0, levelMax)
+    FeatureCard(title = "关机阈值", subtitle = "基线 ${shutdownBase} mV · 最低 ${shutdownLowEnd} mV · 运行截止 ${shownVbatUv ?: "-"} mV", icon = COUIIcons.Lock, tint = cs.primary) {
+        DiscreteLevelSlider(
+            id = "shutdown", label = "关机阈值",
+            value = shutdownLevelForTarget(), levelCount = FastChargeEditor.LEVEL_COUNT,
+            enabled = !state.busy, valueText = { lv -> "${shutdownTargetForLevel(lv)} mV" },
+            onCommit = { lv -> state.updateShutdownTarget(shutdownTargetForLevel(lv)) },
+        )
         if (state.device.batteryType != null || state.device.runtimeVbatUvMv != null) {
             Text(
-                "运行时电池：${state.device.batteryType ?: "-"} · 实际截止 ${state.device.runtimeVbatUvMv?.let { "$it mV" } ?: "-"}；刷入时按实际电池配置同步关机/充电欠压/深度放电阈值。",
+                "运行时电池：${state.device.batteryType ?: "-"} · 实际截止 ${state.device.runtimeVbatUvMv?.let { "$it mV" } ?: "-"}；同步默认节点与运行时电池阈值。",
                 style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 4.dp),
             )
         }
+    }
+
+    Spacer(Modifier.height(8.dp))
+    var fastTab by remember { mutableStateOf("wired") }
+    val fc = state.fastChargeConfig
+    val fcCount = fc.values.size + fc.toggles.count { it.value }
+    FeatureCard(
+        title = "快充自定义",
+        subtitle = when {
+            !state.fastChargeSupported -> "未识别到原版 c17 快充布局"
+            !fc.isTouched -> "每项 4 档 · 松手后生效"
+            else -> "已调整 $fcCount 项 · 松手后生效"
+        },
+        icon = COUIIcons.Lock, tint = cs.primary,
+        trailing = { Pill(if (fc.isTouched) "$fcCount 项" else "原厂", if (fc.isTouched) cs.primary else cs.labelSecondary) },
+    ) {
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for ((id, label) in FastChargeEditor.tabs) {
+                ActionButton(
+                    label, modifier = Modifier.weight(1f), enabled = !state.busy,
+                    style = if (fastTab == id) "primary" else "soft", onClick = { fastTab = id },
+                )
+            }
+        }
+        for (c in FastChargeEditor.controls.filter { it.tab == fastTab }) {
+            DiscreteLevelSlider(
+                id = c.id, label = c.label,
+                value = fc.values[c.id] ?: 0, levelCount = FastChargeEditor.LEVEL_COUNT,
+                enabled = !state.busy && state.fastChargeSupported,
+                valueText = { lv -> FastChargeEditor.controlValueText(c, lv) },
+                onCommit = { lv -> state.setFastChargeLevel(c.id, lv) },
+            )
+        }
+        for (t in FastChargeEditor.toggles.filter { it.tab == fastTab }) {
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(t.label, style = COUITheme.textStyles.bodyM, color = cs.labelPrimary, modifier = Modifier.weight(1f))
+                Switch(
+                    checked = fc.toggles[t.id] == true,
+                    onCheckedChange = { state.setFastChargeToggle(t.id, it) },
+                    enabled = !state.busy && state.fastChargeSupported,
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        ActionButton("恢复默认", modifier = Modifier.fillMaxWidth(), enabled = !state.busy && fc.isTouched, style = "soft", onClick = { state.resetFastCharge() })
     }
 
     Spacer(Modifier.height(8.dp))
@@ -470,20 +564,25 @@ private fun ModifyPage(state: AppState) {
     FeatureCard(
         title = "屏幕超频", subtitle = when {
             !rs.found -> "未识别到活动面板节点"
-            !rs.whitelisted -> "面板 ${rs.profiles.joinToString(" / ").ifEmpty { rs.panelName ?: "-" }} 未在实验白名单"
-            rs.has120 -> "${rs.profiles.joinToString(" / ").ifEmpty { rs.panelName?.removePrefix("qcom,mdss_dsi_") ?: "-" }} · 已识别 120Hz" + if (rs.usedFallback) " · 自动匹配镜像" else ""
-            else -> "无 120Hz 档位"
+            !rs.whitelisted -> "仅适配 AB849 P1 A0022（当前面板未匹配）"
+            state.refreshTargetHz == 0 -> "AB849 P1 A0022 · 120Hz 默认，可选 144/165/175"
+            else -> "AB849 P1 A0022 · 已选 ${state.refreshTargetHz}Hz 扩展档位"
         },
         icon = COUIIcons.ScreenCapture, tint = AccentSky,
-        trailing = { Pill(if (state.refreshTargetHz > 120) "144Hz 实验" else "原厂 120Hz", if (state.refreshTargetHz > 120) AccentAmber else cs.labelSecondary) },
+        trailing = { Pill(if (state.refreshTargetHz == 0) "默认" else "${state.refreshTargetHz}Hz", if (state.refreshTargetHz == 0) cs.labelSecondary else AccentAmber) },
     ) {
-        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ActionButton("原厂 120Hz", modifier = Modifier.weight(1f), style = if (state.refreshTargetHz == 120) "primary" else "tonal", enabled = !state.busy, onClick = { state.updateRefreshTarget(120) })
-            ActionButton("超频 144Hz", modifier = Modifier.weight(1f), style = if (state.refreshTargetHz == 144) "primary" else "soft", enabled = !state.busy && canOc, onClick = { state.updateRefreshTarget(144) })
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (hz in listOf(0, 144, 165, 175)) {
+                ActionButton(
+                    if (hz == 0) "默认" else "${hz}Hz", modifier = Modifier.weight(1f), enabled = !state.busy && canOc,
+                    style = if (state.refreshTargetHz == hz) "primary" else "soft",
+                    onClick = { state.updateRefreshTarget(if (state.refreshTargetHz == hz && hz != 0) 0 else hz) },
+                )
+            }
         }
         Text(
-            if (canOc) "实验项：AB849 新增独立 144Hz 档位并保留原生 120Hz；旧版面板改写已识别 120Hz 档位（存在 ADFR 表时同步）；可能黑屏，请先备份。" else "已验证可调：AB849 P1 A0022、AA613 P3/P7 A0034；其它面板只读。",
-            style = COUITheme.textStyles.bodyXS, color = if (state.refreshTargetHz == 144) AccentAmber else cs.labelSecondary, modifier = Modifier.padding(top = 6.dp),
+            if (canOc) "120Hz 为默认；144/165/175 为第三方扩展值，再次点击已选档位恢复默认。可能黑屏，请先备份。" else "屏幕超频仅适配面板 AB849 P1 A0022。",
+            style = COUITheme.textStyles.bodyXS, color = if (state.refreshTargetHz != 0) AccentAmber else cs.labelSecondary, modifier = Modifier.padding(top = 6.dp),
         )
     }
 
@@ -503,6 +602,7 @@ private fun ModifyPage(state: AppState) {
             val tagColor = when (module) {
                 "风驰" -> AccentViolet
                 "关机阈值" -> cs.primary
+                "快充" -> cs.primary
                 "屏幕超频" -> AccentAmber
                 else -> AccentSky
             }
@@ -654,9 +754,9 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
     val statusLabel = when {
         pendingReboot -> "已完成"
         state.busy || state.planning -> "处理中"
-        gate != null -> "不可刷入"
         confirming -> "待确认"
-        ext == null && !ready -> "不可刷入"
+        ext == null && !ready -> "未选择镜像"
+        gate != null -> "不可刷入"
         else -> "可刷入"
     }
     val statusColor = when (statusLabel) {
@@ -829,16 +929,130 @@ private fun SettingsPage(state: AppState, onPickFolder: () -> Unit) {
     Spacer(Modifier.height(8.dp))
     FeatureCard(
         title = "关于",
-        subtitle = "项目信息与 GitHub 仓库",
+        subtitle = "项目信息、更新与镜像仓库",
         icon = COUIIcons.Info, tint = AccentViolet,
     ) {
         SettingsInfoRow("项目", "DTBO 工具箱")
+        val updateSummary = when (val us = state.updateState) {
+            UpdateUiState.Idle -> "点击检查"
+            UpdateUiState.Checking -> "检查中…"
+            UpdateUiState.UpToDate -> state.updateMessage ?: "已是最新版本"
+            is UpdateUiState.Available -> "发现新版本 ${us.release.versionName}"
+            is UpdateUiState.Error -> "检查失败，点击重试"
+        }
+        SettingsInfoRow("检查更新", updateSummary, valueColor = if (state.updateState is UpdateUiState.Available) cs.primary else cs.labelSecondary, onClick = { state.checkUpdate(force = true) })
         SettingsInfoRow("GitHub", GITHUB_REPO_URL, valueColor = cs.primary, onClick = {
             runCatching {
                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_REPO_URL)))
             }
         })
+        SettingsInfoRow("Gitee", GITEE_REPO_URL, valueColor = cs.primary, onClick = {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GITEE_REPO_URL)))
+            }
+        })
         SettingsInfoRow("适配机型", "真我 GT7 Pro（RMX5010）")
         SettingsInfoRow("版本", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+    }
+}
+
+private fun openUrl(context: Context, url: String) {
+    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+}
+
+@Suppress("DEPRECATION")
+private fun requestInstall(context: Context, uri: Uri) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+        runCatching {
+            context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
+        }
+        return
+    }
+    val intent = Intent(Intent.ACTION_INSTALL_PACKAGE)
+        .setDataAndType(uri, "application/vnd.android.package-archive")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    runCatching { context.startActivity(intent) }
+}
+
+private fun formatUpdateSize(bytes: Long): String = when {
+    bytes >= 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    bytes > 0 -> "${bytes / 1024} KB"
+    else -> "大小未知"
+}
+
+@Composable
+private fun UpdateDialog(state: AppState) {
+    val cs = COUITheme.colorScheme
+    val context = LocalContext.current
+    val available = state.updateState as? UpdateUiState.Available
+    val error = (state.updateState as? UpdateUiState.Error)?.takeIf { state.updateMessage != null }
+    if (available == null && error == null) return
+    val release = available?.release
+    Box(
+        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f)).clickable { state.dismissUpdateDialog() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Card(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).clickable { },
+            cornerRadius = 22.dp, insideMargin = PaddingValues(20.dp),
+        ) {
+            Text(
+                if (release != null) "发现新版本 ${release.versionName}" else "检查更新失败",
+                style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary,
+            )
+            Spacer(Modifier.height(8.dp))
+            if (release != null) {
+                Text(
+                    "来源 ${release.source} · ${release.tag} · ${formatUpdateSize(release.sizeBytes)}",
+                    style = COUITheme.textStyles.bodyS, color = cs.labelSecondary,
+                )
+                val notes = release.notes.trim().take(400)
+                if (notes.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(notes, style = COUITheme.textStyles.bodyS, color = cs.labelPrimary, maxLines = 6)
+                }
+                val progress = state.updateProgress
+                if (progress != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Box(Modifier.fillMaxWidth().height(6.dp).background(cs.labelSecondary.copy(alpha = 0.25f), RoundedCornerShape(3.dp))) {
+                        Box(Modifier.fillMaxWidth(progress / 100f).height(6.dp).background(cs.primary, RoundedCornerShape(3.dp)))
+                    }
+                    Text("下载并校验中 $progress%", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 4.dp))
+                }
+                val msg = state.updateMessage
+                if (msg != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(msg, style = COUITheme.textStyles.bodyXS, color = cs.error)
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val installUri = state.pendingInstallUri
+                    when {
+                        installUri != null -> ActionButton("立即安装", modifier = Modifier.weight(1f), style = "primary", onClick = { requestInstall(context, installUri) })
+                        release.sha256 != null -> ActionButton(
+                            if (progress == null) "下载并校验" else "校验中…",
+                            modifier = Modifier.weight(1f), enabled = progress == null, style = "primary",
+                            onClick = { state.downloadUpdate(release) },
+                        )
+                        else -> ActionButton("前往下载", modifier = Modifier.weight(1f), style = "primary", onClick = { openUrl(context, release.releaseUrl) })
+                    }
+                    if (release.sha256 != null) {
+                        ActionButton("浏览器", modifier = Modifier.weight(1f), style = "soft", onClick = { openUrl(context, release.releaseUrl) })
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ActionButton("忽略此版本", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdate(release.tag) })
+                    ActionButton("关闭", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdateDialog() })
+                }
+            } else {
+                Text(error?.message.orEmpty(), style = COUITheme.textStyles.bodyS, color = cs.error, maxLines = 4)
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ActionButton("重试", modifier = Modifier.weight(1f), style = "primary", onClick = { state.checkUpdate(force = true) })
+                    ActionButton("关闭", modifier = Modifier.weight(1f), style = "soft", onClick = { state.dismissUpdateDialog() })
+                }
+            }
+        }
     }
 }

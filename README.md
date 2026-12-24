@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff?style=flat-square" alt="Kotlin Compose" />
   <img src="https://img.shields.io/badge/UI-COUI-0e9f8a?style=flat-square" alt="COUI" />
   <img src="https://img.shields.io/badge/Nav-Liquid%20Glass-38bdf8?style=flat-square" alt="Liquid Glass" />
-  <img src="https://img.shields.io/badge/Version-0.1.0%20Public-10b981?style=flat-square" alt="Version 0.1.0" />
+  <img src="https://img.shields.io/badge/Version-0.2.0%20Public-10b981?style=flat-square" alt="Version 0.2.0" />
   <img src="https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square" alt="License Apache 2.0" />
 </p>
 
@@ -33,7 +33,7 @@
   <tr>
     <td width="25%" align="center" valign="top">
       <strong>修改</strong><br />
-      <sub>风驰 HMBird 节点<br />关机阈值调节<br />144Hz 屏幕实验</sub>
+      <sub>风驰 HMBird 节点<br />关机阈值 / 快充自定义<br />120 官方默认 / 144·165·175 扩展</sub>
     </td>
     <td width="25%" align="center" valign="top">
       <strong>云控</strong><br />
@@ -52,7 +52,7 @@
 
 ### 实机界面预览
 
-<p align="center"><sub>以下为真我 GT7 Pro（RMX5010）实机截图，版本 0.1.0</sub></p>
+<p align="center"><sub>以下为真我 GT7 Pro（RMX5010）实机截图，版本 0.1.0 起</sub></p>
 
 <table>
   <tr>
@@ -62,7 +62,7 @@
     </td>
     <td width="50%" align="center" valign="top">
       <img src="assets/screenshots/modify.webp" width="320" alt="修改页" /><br />
-      <sub>修改 · HMBird、关机阈值与屏幕档位</sub>
+      <sub>修改 · HMBird、关机/快充与成品屏幕档位</sub>
     </td>
   </tr>
   <tr>
@@ -101,11 +101,12 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 ## 核心功能
 
 ### 修改页
-当前修改页只保留三项功能，未保留的温控、充电等功能已从代码中移除：
+当前修改页包含风驰、关机阈值、快充自定义和屏幕档位，未保留的温控等功能已从代码中移除：
 
 - **风驰 HMBird 节点**：通过 `__fixups__` 的 `soc` 目标与 PMIC/重启锚点定位 fragment，插入 `oplus,hmbird/version_type/type = "HMBIRD_OGKI"`；已存在时不重复插入。
-- **关机阈值**：在 `2800–3060 mV` 范围内双向修改，按运行时电池 profile 补齐并同步欠压、关机上限、充电欠压与深度放电阈值。
-- **屏幕超频（实验）**：对白名单面板支持 144Hz 实验档位；AB849 采用克隆原生 120Hz timing 的新增档位方案，保留原生 120Hz 作为回退。
+- **关机阈值**：4 档粗调（基线 → `2800 mV`），同步修改默认 `oplus,comm` 三项欠压/关机阈值与 `silicon_p_x24` 深度放电阈值；拖动中不重建镜像，松手后提交；未触碰时零改动。
+- **快充自定义**：保留有线 / UFCS / PPS / 电池温区四页全部 50 个独立调节项与 5 个配套结构开关；每个调节项仅 4 档（原厂 / 低档 / 中档 / 高档），拖动中只更新本地显示、松手后提交一次计划，避免滑动反复重建约 25MB 镜像造成卡顿。全部调到高档并打开开关时精确对齐成品端点；中间档在原厂与成品范围内受约束调整，不整份克隆其它变体的 profile 数值。
+- **屏幕档位（实验）**：仅适配 `AB849 P1 A0022` 面板（旧 AA613 等面板已移除）；`120Hz` 保持官方默认时序不变，`144 / 165 / 175Hz` 为第三方扩展值，再次点击已选档位恢复官方默认。
 
 ### 云控页
 - 提供 `24831`（一加 15）、`24821`（一加 13T）、`24851`（一加 Ace 6）、`24875`（一加 13s）四个机型项目号预设。
@@ -122,7 +123,7 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 - **DTBO 保存位置**：默认保存到公共 `Download`，也可通过系统目录选择器指定任意可写文件夹，并持久化访问授权。
 - **刷入前保存原版镜像**：控制刷入前是否自动备份当前槽原版镜像。
 - **缓存管理**：清理解包/打包缓存、旧会话镜像副本和 AVB 临时文件，保留当前正在使用的会话镜像。
-- **关于**：展示项目信息、GitHub 仓库地址、适配机型说明和当前版本号。
+- **关于**：展示项目信息、GitHub / Gitee 仓库地址、适配机型、当前版本号与“检查更新”。启动后自动节流检查公开 Releases，新版本弹窗支持 Gitee 优先、GitHub 兜底；应用内下载会校验 SHA-256（发布提供时）与 APK 签名证书，确认后由用户手动安装，不自动刷写分区。
 
 ## 技术栈与实现要点
 
@@ -145,14 +146,15 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 
 ## 下载与版本
 
-当前公开首版版本号为 **`0.1.0`（versionCode 1）**。
+当前版本号为 **`0.2.0`（versionCode 2）**。
 
 - GitHub Releases：<https://github.com/qvq9999/dtbo-toolbox/releases>
-- 本地构建输出：`dist/DTBOToolbox-0.1.0-release.apk`（构建后生成，未纳入 Git）
-- 当前 Release APK：27,823,004 字节，SHA-256 `73325B3AC77DBABF310A82A2E8031CD7C23F0D215F7AFCD11D53EE3EA1004F99`
+- Gitee 镜像：<https://gitee.com/qvq9999/dtbo-toolbox/>（国内下载更快，Release 与 GitHub 保持同一 APK）
+- 本地构建输出：`dist/DTBOToolbox-0.2.0-release.apk`（构建后生成，未纳入 Git）
+- 当前 Release APK：27,856,448 字节，SHA-256 `95384865F0887FAA769BAA06B4E51263E9CF0D6FE7C1BF653A387E5EEAFA8A40`
 - 签名证书 SHA-256（V2）：`fc5fc9ad41782b6614e64a1a49f2ebae21717647f8a05d9fb3515b286f3f71ad`（使用项目 Release 密钥签名）
 
-> 早期内部开发版曾使用过更高的 versionCode；从内部开发包覆盖安装公开 `0.1.0` 时，如系统提示降级安装，请先卸载旧开发包或备份后使用允许降级的安装方式。
+> 早期内部开发版曾使用过更高的 versionCode；从内部开发包覆盖安装公开版时，如系统提示降级安装，请先卸载旧开发包或备份后使用允许降级的安装方式。
 
 ## 构建与测试
 
