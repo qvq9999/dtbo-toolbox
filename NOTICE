@@ -1,0 +1,14 @@
+DTBO 工具箱
+Copyright 2026 qvq9999
+
+This product includes software developed by third parties. The full
+attribution and license information is provided in THIRD_PARTY_NOTICES.md.
+
+Principal components:
+- COUI (https://github.com/suqi8/coui) — Apache License 2.0
+- AndroidLiquidGlass (https://github.com/Kyant0/AndroidLiquidGlass) — Apache License 2.0
+- AndroidX / Jetpack Compose (https://developer.android.com/jetpack) — Apache License 2.0
+- Kotlin / kotlinx.coroutines (https://kotlinlang.org) — Apache License 2.0
+- AOSP avbtool (https://android.googlesource.com/platform/external/avb/) — Apache License 2.0
+- OpenSSL (https://www.openssl.org/) — Apache License 2.0
+- Python 3.12 runtime (https://www.python.org/) — Python Software Foundation License 2.0

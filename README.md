@@ -1,5 +1,3 @@
-<!-- 发布前可按需补充 LICENSE 文件。 -->
-
 <p align="center">
   <img src="assets/ic_launcher_master_1024.png" width="104" alt="DTBO 工具箱图标" />
 </p>
@@ -16,6 +14,7 @@
   <img src="https://img.shields.io/badge/UI-COUI-0e9f8a?style=flat-square" alt="COUI" />
   <img src="https://img.shields.io/badge/Nav-Liquid%20Glass-38bdf8?style=flat-square" alt="Liquid Glass" />
   <img src="https://img.shields.io/badge/Version-0.1.0%20Public-10b981?style=flat-square" alt="Version 0.1.0" />
+  <img src="https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square" alt="License Apache 2.0" />
 </p>
 
 <p align="center">
@@ -47,6 +46,43 @@
     <td width="25%" align="center" valign="top">
       <strong>设置</strong><br />
       <sub>自定义保存目录<br />解包/打包缓存清理<br />GitHub 项目信息</sub>
+    </td>
+  </tr>
+</table>
+
+### 实机界面预览
+
+<p align="center"><sub>以下为真我 GT7 Pro（RMX5010）实机截图，版本 0.1.0</sub></p>
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="assets/screenshots/overview.webp" width="320" alt="总览页" /><br />
+      <sub>总览 · 设备状态与镜像信息</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="assets/screenshots/modify.webp" width="320" alt="修改页" /><br />
+      <sub>修改 · HMBird、关机阈值与屏幕档位</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="assets/screenshots/cloud.webp" width="320" alt="云控页" /><br />
+      <sub>云控 · 项目号预设与一键重置</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="assets/screenshots/flash.webp" width="320" alt="刷写页" /><br />
+      <sub>刷写 · 当前槽目标与备份策略</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="assets/screenshots/settings.webp" width="320" alt="设置页" /><br />
+      <sub>设置 · 保存位置、备份与缓存</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="assets/screenshots/about.webp" width="320" alt="关于卡片" /><br />
+      <sub>关于 · GitHub 地址与适配机型</sub>
     </td>
   </tr>
 </table>
@@ -156,7 +192,10 @@ DTBO/
 ├── app/                      # Android 应用与 :core:dtbo 核心模块
 │   ├── app/src/main/         # Compose UI、AVB、刷写、LSPosed 入口与资源
 │   └── core/dtbo/            # 纯 Kotlin DTBO/FDT 解析与修改库
-├── assets/                   # README 图标与预览卡片
+├── assets/                   # README 图标、预览卡片与实机截图
+├── LICENSE                   # Apache License 2.0
+├── NOTICE                    # 项目与第三方组件归属声明
+├── THIRD_PARTY_NOTICES.md    # 第三方许可证清单
 └── README.md
 ```
 
@@ -166,6 +205,12 @@ DTBO/
 
 - 仓库地址：<https://github.com/qvq9999/dtbo-toolbox>
 - 应用内位置：设置页 → **关于** → **GitHub**（可点击跳转，常量 `GITHUB_REPO_URL`）
+
+## 许可证
+
+本项目采用 [Apache License 2.0](LICENSE)。
+
+第三方组件与运行时资源的许可证清单见 [NOTICE](NOTICE) 和 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 免责声明
 
