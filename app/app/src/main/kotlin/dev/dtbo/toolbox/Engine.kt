@@ -218,7 +218,11 @@ object Engine {
             // do not synthesize whole sibling profile clones into parent nodes here.
             PowerEditor.setShutdownVoltage(blob, shutdownTargetMv, changes, batteryType)
         }
-        if (refreshTargetHz != 0) {
+        if (refreshTargetHz == 0 || refreshTargetHz == 120) {
+            // Selecting the official default must also undo a product/overclocked timing set that
+            // the loaded baseline already carried; on a stock image this is a no-op.
+            DisplayEditor.restoreStock(blob, panelName, changes, autoDiscover = true)
+        } else {
             val n = DisplayEditor.overclock(blob, panelName, refreshTargetHz, changes, autoDiscover = true)
             if (n == 0) notes.add("屏幕超频仅适配 AB849 P1 A0022 成品面板，当前条目未命中")
         }

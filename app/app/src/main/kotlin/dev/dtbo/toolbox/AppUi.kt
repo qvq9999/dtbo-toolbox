@@ -540,6 +540,7 @@ private fun friendlyName(c: Change): String {
         c.property == "deep_spec,uv_thr" -> "深度放电保护阈值"
         c.module == "屏幕超频" && c.property == "cell-index" -> "档位索引"
         c.property == "product_timing_set" -> "扩展时序档位"
+        c.property == "default_timing_set" -> "恢复原厂时序"
         c.module == "屏幕超频" && c.property == "oplus,panel_backlight_check_disable" -> "背光检查开关"
         c.module == "快充" -> FastChargeEditor.friendlyProperty(c.property)
         c.module == "屏幕超频" -> when {

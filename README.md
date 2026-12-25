@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff?style=flat-square" alt="Kotlin Compose" />
   <img src="https://img.shields.io/badge/UI-COUI-0e9f8a?style=flat-square" alt="COUI" />
   <img src="https://img.shields.io/badge/Nav-Liquid%20Glass-38bdf8?style=flat-square" alt="Liquid Glass" />
-  <img src="https://img.shields.io/badge/Version-0.2.0%20Public-10b981?style=flat-square" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/Version-0.3.0%20Public-10b981?style=flat-square" alt="Version 0.3.0" />
   <img src="https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square" alt="License Apache 2.0" />
 </p>
 
@@ -123,7 +123,7 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 - **DTBO 保存位置**：默认保存到公共 `Download`，也可通过系统目录选择器指定任意可写文件夹，并持久化访问授权。
 - **刷入前保存原版镜像**：控制刷入前是否自动备份当前槽原版镜像。
 - **缓存管理**：清理解包/打包缓存、旧会话镜像副本和 AVB 临时文件，保留当前正在使用的会话镜像。
-- **关于**：紧凑展示项目、版本、适配机型、可点击的 `GitHub` / `Gitee` 短链接，底部为「更新日志」与「检查更新」两枚 COUI 按钮。更新日志仅在设置页手动打开（含 0.2.0 与 0.1.0 记录），启动时不再自动弹出；应用内检查更新以 Gitee 优先、GitHub 兜底，下载后校验 SHA-256（发布提供时）与 APK 签名证书，确认后由用户手动安装，不自动刷写分区。
+- **关于**：紧凑展示项目、版本、适配机型、可点击的 `GitHub` / `Gitee` 短链接，底部为「更新日志」与「检查更新」两枚 COUI 按钮。更新日志仅在设置页手动打开（含 0.3.0、0.2.0 与 0.1.0 记录），启动时不再自动弹出；应用内检查更新以 Gitee 优先、GitHub 兜底，下载后校验 SHA-256（发布提供时）与 APK 签名证书，确认后由用户手动安装，不自动刷写分区。
 
 - **页面过渡与弹窗动效**：底部导航与页面空白处横向滑动均使用 `HorizontalPager` 全宽横向切页（跟手滑动、各页保留独立滚动位置，滑块等控件自行消费手势不会误切页）；更新与更新日志弹窗打开/关闭带淡入缩放动画，点击空白处或按返回键不会关闭，仅通过弹窗内按钮关闭。
 
@@ -148,12 +148,12 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 
 ## 下载与版本
 
-当前版本号为 **`0.2.0`（versionCode 2）**。
+当前版本号为 **`0.3.0`（versionCode 3）**。
 
 - GitHub Releases：<https://github.com/qvq9999/dtbo-toolbox/releases>
 - Gitee 镜像：<https://gitee.com/qvq9999/dtbo-toolbox/>（国内下载更快，Release 与 GitHub 保持同一 APK）
-- 本地构建输出：`dist/DTBOToolbox-0.2.0-release.apk`（构建后生成，未纳入 Git）
-- 当前 Release APK：27,889,216 字节，SHA-256 `E6B565D49F59A55E265E806CBCC667E8B144B8C035E8E9935AF0B7976C71962B`
+- 本地构建输出：`dist/DTBOToolbox-0.3.0-release.apk`（构建后生成，未纳入 Git）
+- 当前 Release APK：27,889,220 字节，SHA-256 `85DA4B036964EFA5A229C188A5FF814A9E308D0BC61F0136359729F1794BAD66`
 - 签名证书 SHA-256（V2）：`fc5fc9ad41782b6614e64a1a49f2ebae21717647f8a05d9fb3515b286f3f71ad`（使用项目 Release 密钥签名）
 
 > 早期内部开发版曾使用过更高的 versionCode；从内部开发包覆盖安装公开版时，如系统提示降级安装，请先卸载旧开发包或备份后使用允许降级的安装方式。

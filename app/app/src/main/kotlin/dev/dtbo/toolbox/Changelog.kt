@@ -12,6 +12,18 @@ object Changelog {
 
     val history: List<ReleaseNotes> = listOf(
         ReleaseNotes(
+            version = "0.3.0",
+            code = 3,
+            date = "2026-12-25",
+            features = listOf(
+                "屏幕超频支持原厂回退：成品或已超频镜像选择「默认」时，恢复原厂 60 / 120Hz 时序与背光检查属性",
+            ),
+            optimizations = listOf(
+                "优化默认档回读：恢复后识别为原厂默认，可再次选择 144 / 165 / 175Hz 往返切换",
+                "重复选择默认档保持幂等，原厂镜像选择默认不产生改动",
+            ),
+        ),
+        ReleaseNotes(
             version = "0.2.0",
             code = 2,
             date = "2026-12-25",

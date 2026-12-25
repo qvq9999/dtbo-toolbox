@@ -163,6 +163,58 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
         return desired.size
     }
 
+    private fun stockTimingNodes(): List<FdtNode> = ReplicaDisplayStockData.timings.map { spec ->
+        FdtNode(spec.name).apply {
+            for ((name, value) in spec.props) props.add(FdtProperty(name, b64(value).copyOf()))
+        }
+    }
+
+    /** Reinsert the empty stock backlight-check property at its original position. */
+    private fun restoreBacklightCheck(panel: FdtNode): Boolean {
+        val name = ReplicaDisplayStockData.BACKLIGHT_CHECK_DISABLE
+        if (panel.prop(name) != null) return false
+        val prop = FdtProperty(name, ByteArray(0))
+        val at = panel.props.indexOfFirst { it.name == ReplicaDisplayStockData.BACKLIGHT_CHECK_ANCHOR }
+        if (at >= 0) panel.props.add(at, prop) else panel.props.add(prop)
+        return true
+    }
+
+    /**
+     * Restore the official AB849 P1 A0022 120Hz layout (timing@sa_fhd_60 / timing@sa_fhd_120 /
+     * timing@oa_fhd_120) and the backlight-check property removed by the extension sets.
+     * A stock image is already in this state (no-op); a product or previously overclocked image
+     * gets real edits, so choosing "默认" actually removes the overclock instead of ignoring it.
+     */
+    fun restoreStock(blob: FdtBlob, panelName: String?, changes: MutableList<Change>, autoDiscover: Boolean = false): Int {
+        val support = scan(blob, panelName, autoDiscover)
+        if (!support.whitelisted) return 0
+        if (support.targets.isEmpty() || !support.targets.all { it == PANEL_AB849_A0022 }) return 0
+        val panel = activePanel(blob, PANEL_AB849_A0022) ?: return 0
+        val dt = panel.child(TIMINGS) ?: return 0
+        val baseline = stockTimingNodes()
+        if (baseline.isEmpty()) return 0
+        val current = dt.children
+        val timingsAlready = current.size == baseline.size && current.zip(baseline).all { (a, b) -> sameTiming(a, b) }
+        val variantNames = setOf(panel.name, panel.name + "_t0evt", panel.name + "_bigdc", panel.name + "_smalldc")
+        val targetPanels = blob.root.walk().map { it.second }
+            .filter { it.name in variantNames && it.child(TIMINGS) != null }.toList()
+        val missingBacklight = targetPanels.filter { it.prop(ReplicaDisplayStockData.BACKLIGHT_CHECK_DISABLE) == null }
+        if (timingsAlready && missingBacklight.isEmpty()) return baseline.size
+
+        val oldNames = current.joinToString(",") { it.name }
+        if (!timingsAlready) {
+            dt.children.clear()
+            dt.children.addAll(baseline)
+            changes.add(Change("屏幕超频", "/display/default_timings", "default_timing_set", oldNames, "原厂 120Hz: " + baseline.joinToString(",") { it.name }))
+        }
+        var restored = 0
+        for (p in missingBacklight) if (restoreBacklightCheck(p)) restored++
+        if (restored > 0) {
+            changes.add(Change("屏幕超频", "/display/backlight_check", ReplicaDisplayStockData.BACKLIGHT_CHECK_DISABLE, "已移除", "恢复原厂属性（$restored 处）"))
+        }
+        return baseline.size
+    }
+
     /** targetHz: 0/120 = official default untouched; 144/165/175 = third-party extension sets. */
     fun overclock(blob: FdtBlob, panelName: String?, targetHz: Int, changes: MutableList<Change>, autoDiscover: Boolean = false): Int {
         require(targetHz in SUPPORTED_TARGETS) { "刷新率档位仅支持 0/120/144/165/175" }

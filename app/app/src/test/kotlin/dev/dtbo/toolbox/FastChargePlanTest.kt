@@ -116,4 +116,31 @@ class FastChargePlanTest {
             assertArrayEquals("entry #$i must stay byte-identical", img.image.entries[i].dtBytes, out.image.entries[i].dtBytes)
         }
     }
+
+    @Test
+    fun selectingDefaultOnFinishedImageRestoresStockRefreshTimings() {
+        if (!productFile.isFile) return
+        val img = Engine.loadFromBytes("finished.img", productFile.readBytes())
+        val before = Engine.inspectEntry(img, 2)
+        assertEquals(175, DisplayEditor.currentRefreshHz(before, DisplayEditor.PANEL_AB849_A0022))
+        val plan = Engine.buildPlan(img, 2, false, null, 0, panel, battery, null)
+        assertTrue("default must produce a real timing restore edit", plan.changes.any { it.property == "default_timing_set" })
+        assertTrue(plan.changes.any { it.property == "oplus,panel_backlight_check_disable" })
+        val out = Engine.loadFromBytes("restored.img", plan.patchedDtbo)
+        val after = FdtBlob.parse(out.image.entries[2].dtBytes)
+        assertEquals(0, DisplayEditor.currentRefreshHz(after, DisplayEditor.PANEL_AB849_A0022))
+        val main = DisplayEditor.activePanel(after, DisplayEditor.PANEL_AB849_A0022)!!
+        assertEquals(
+            listOf("timing@sa_fhd_60", "timing@sa_fhd_120", "timing@oa_fhd_120"),
+            main.child("qcom,mdss-dsi-display-timings")!!.children.map { it.name },
+        )
+        for (i in img.image.entries.indices) if (i != 2) {
+            assertArrayEquals("entry #$i must stay byte-identical", img.image.entries[i].dtBytes, out.image.entries[i].dtBytes)
+        }
+        // On a stock image the same "default" selection stays a byte-identical no-op.
+        val stock = base() ?: return
+        val official = Engine.buildPlan(stock, 2, false, null, 0, panel, battery, null)
+        assertTrue(official.changes.isEmpty())
+        assertArrayEquals(stock.image.entries[2].dtBytes, official.patchedDtbo.let { Engine.loadFromBytes("same.img", it).image.entries[2].dtBytes })
+    }
 }
