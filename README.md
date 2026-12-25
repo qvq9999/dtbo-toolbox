@@ -153,7 +153,7 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 - GitHub Releases：<https://github.com/qvq9999/dtbo-toolbox/releases>
 - Gitee 镜像：<https://gitee.com/qvq9999/dtbo-toolbox/>（国内下载更快，Release 与 GitHub 保持同一 APK）
 - 本地构建输出：`dist/DTBOToolbox-0.4.0-release.apk`（发布构建后生成，未纳入 Git）
-- 当前 Release APK：27,938,376 字节，SHA-256 `B04B78B524BF7B50BD34F8238988C073019E1617986B677B2E6234CCE2519614`
+- 当前 Release APK：27,938,376 字节，SHA-256 `C9F71E3EA2D0318973AD9E3E159EC3840521F72F7C2D391C69FAADD8701D47AF`
 - 签名证书 SHA-256（V2）：`fc5fc9ad41782b6614e64a1a49f2ebae21717647f8a05d9fb3515b286f3f71ad`（使用项目 Release 密钥签名）
 
 > 早期内部开发版曾使用过更高的 versionCode；从内部开发包覆盖安装公开版时，如系统提示降级安装，请先卸载旧开发包或备份后使用允许降级的安装方式。

@@ -24,6 +24,7 @@ object Changelog {
             optimizations = listOf(
                 "结构回退按原厂字节精确回填并保持幂等：还原 fixups / symbols / local_fixups，重编号镜像自动重定向、phandle 冲突自动改号",
                 "刷新率测试窗口仅可通过显式关闭键退出，打开期间保持亮屏",
+                "更新弹窗可完整显示更新日志，并隐藏 versionCode 技术行",
             ),
         ),
         ReleaseNotes(

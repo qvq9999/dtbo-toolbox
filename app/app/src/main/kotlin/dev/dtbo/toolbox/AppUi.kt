@@ -1268,13 +1268,23 @@ private fun UpdateDialog(state: AppState) {
                 Spacer(Modifier.height(14.dp))
                 when {
                     release != null -> {
-                        val notes = release.notes.trim()
+                        // Hide the machine-readable "versionCode: N" line from the human-facing log.
+                        val notes = release.notes.trim().lines()
+                            .filterNot { it.trim().matches(Regex("(?i)^versionCode\\s*[:=]?\\s*\\d+$")) }
+                            .joinToString("\n").trim()
                         if (notes.isNotBlank()) {
                             Text(
                                 notes,
                                 style = COUITheme.textStyles.bodyS,
                                 color = cs.labelPrimary,
-                                modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                            )
+                            Text(
+                                "查看完整更新日志",
+                                style = COUITheme.textStyles.bodyXS,
+                                color = cs.primary,
+                                textDecoration = TextDecoration.Underline,
+                                modifier = Modifier.padding(top = 6.dp).clickable { state.openChangelog() },
                             )
                             Spacer(Modifier.height(10.dp))
                         }
