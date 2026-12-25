@@ -34,6 +34,36 @@ data class ReplicaPropEdit(
 
 enum class ReplicaOpType { REMOVE_FRAGMENT, REMOVE_NODE, ADD_NODE, ADD_PROP, REMOVE_PROP }
 
+/** One property of an embedded factory node, value kept as Base64 bytes (order preserved). */
+data class ReplicaStockProp(val name: String, val valueB64: String)
+
+/** An embedded factory node subtree. Used to rebuild removed nodes/fragments byte-exactly. */
+data class ReplicaStockNode(val name: String, val props: List<ReplicaStockProp>, val children: List<ReplicaStockNode>)
+
+/** A pruned metadata property to re-insert at its original position (index within its parent). */
+data class ReplicaMetaProp(val index: Int, val name: String, val valueB64: String)
+
+/**
+ * Factory-restore recipe for a structural removal, captured from the original c17 image.
+ * Only REMOVE_* ops carry one; ADD_* ops are reverted by simply removing what they added.
+ *
+ * [index] is the original insertion position (child list, property list or root fragment list).
+ * [anchor] is (a) a surviving sibling node name for REMOVE_NODE, (b) a surviving property name
+ * on the same node for REMOVE_PROP, or (c) the comma-joined target labels of the fragment that
+ * preceded a removed fragment (for REMOVE_FRAGMENT). It locates the parent without relying on
+ * fragment numbering, which shifts when a fragment is removed.
+ */
+data class ReplicaStructRestore(
+    val index: Int,
+    val anchor: String,
+    val propB64: String? = null,
+    val node: ReplicaStockNode? = null,
+    val fixups: List<ReplicaMetaProp> = emptyList(),
+    val symbols: List<ReplicaMetaProp> = emptyList(),
+    val localFixupIndex: Int = -1,
+    val localFixup: ReplicaStockNode? = null,
+)
+
 data class ReplicaStructOp(
     val type: ReplicaOpType,
     val frag: String,
@@ -42,6 +72,7 @@ data class ReplicaStructOp(
     val name: String,
     val valueB64: String,
     val owner: String,
+    val restore: ReplicaStructRestore? = null,
 )
 
 data class DisplayTimingEndpoint(
@@ -62,8 +93,14 @@ data class DisplayTimingEndpoint(
 data class FastChargeConfig(
     val values: Map<String, Int> = emptyMap(),
     val toggles: Map<String, Boolean> = emptyMap(),
+    /**
+     * Structural switches that the loaded baseline already had applied but the user now wants
+     * turned back to factory. Kept separate from [toggles] so an "already applied" baseline does
+     * not read as a user edit while an explicit OFF does.
+     */
+    val restoreToggles: Set<String> = emptySet(),
 ) {
-    val isTouched: Boolean get() = values.isNotEmpty() || toggles.values.any { it }
+    val isTouched: Boolean get() = values.isNotEmpty() || toggles.values.any { it } || restoreToggles.isNotEmpty()
 
     companion object {
         /** Every control at maximum level and every structural switch on = full endpoint replica. */
@@ -527,6 +564,7 @@ object FastChargeEditor {
             ratios[id] = level.toDouble() / MAX_LEVEL
         }
         for ((id, on) in config.toggles) if (on && !isValidToggle(id)) throw IllegalArgumentException("未知配套开关：$id")
+        for (id in config.restoreToggles) if (!isValidToggle(id)) throw IllegalArgumentException("未知配套开关：$id")
 
         var changedCount = 0
         val moduleName = "快充"
@@ -558,6 +596,8 @@ object FastChargeEditor {
         }
 
         val activeToggles = config.toggles.filterValues { it }.keys
+        val restoreToggles = config.restoreToggles.toSet()
+        var structuralTouched = false
         if (activeToggles.isNotEmpty()) {
             val ops = structOps.filter { it.owner in activeToggles }
             val typeOrder = mapOf(
@@ -599,6 +639,13 @@ object FastChargeEditor {
                 }
                 if (mutated) detailCounts[o.owner] = (detailCounts[o.owner] ?: 0) + 1
             }
+            structuralTouched = true
+        }
+        if (restoreToggles.isNotEmpty()) {
+            restoreStructure(blob.root, restoreToggles, detailCounts)
+            structuralTouched = true
+        }
+        if (structuralTouched) {
             cleanMetadata(blob.root)
             validateMetadata(blob.root)
         }
@@ -614,7 +661,287 @@ object FastChargeEditor {
             val count = detailCounts[tid] ?: 0
             if (count > 0) changes.add(Change(moduleName, "/struct/$tid", "struct:$tid", "(原厂)", "${t.label}（$count 项）"))
         }
-        return changedCount + activeToggles.count { (detailCounts[it] ?: 0) > 0 }
+        for (tid in restoreToggles) {
+            val t = toggleById.getValue(tid)
+            val count = detailCounts[tid] ?: 0
+            if (count > 0) changes.add(Change(moduleName, "/struct/$tid", "restore:$tid", "(已应用)", "恢复原厂·${t.label}（$count 项）"))
+        }
+        return changedCount + (activeToggles + restoreToggles).count { (detailCounts[it] ?: 0) > 0 }
+    }
+
+    // ---- Structural restore (turn a baseline-applied switch back to factory) ---------------
+
+    private fun buildStockNode(sn: ReplicaStockNode, renameTo: String? = null): FdtNode {
+        val n = FdtNode(renameTo ?: sn.name)
+        for (p in sn.props) n.props.add(FdtProperty(p.name, b64(p.valueB64).copyOf()))
+        for (c in sn.children) n.children.add(buildStockNode(c))
+        return n
+    }
+
+    /** Target labels of a fragment, read from __fixups__ (e.g. "/fragment@43:target:0" -> modem_pas). */
+    private fun fragmentTargetLabels(root: FdtNode, fragName: String): Set<String> {
+        val fx = root.child("__fixups__") ?: return emptySet()
+        val prefix = "/$fragName:target:"
+        val out = HashSet<String>()
+        for (p in fx.props) {
+            val text = p.value.decodeToString().trimEnd('\u0000')
+            for (entry in text.split('\u0000')) if (entry.startsWith(prefix)) out.add(p.name)
+        }
+        return out
+    }
+
+    /** Overlay parent resolved under any fragment, matched uniquely by a surviving sibling anchor. */
+    private fun locateOverlayParent(root: FdtNode, parentRel: String, siblingAnchor: String): FdtNode? {
+        var found: FdtNode? = null
+        for (frag in root.children) {
+            val ov = frag.child("__overlay__") ?: continue
+            val par = resolveRel(ov, parentRel) ?: continue
+            if (findChildSegment(par, siblingAnchor) != null) {
+                if (found != null) return found // keep first; anchors are chosen unique
+                found = par
+            }
+        }
+        return found
+    }
+
+    /** Node at [path] under any fragment, matched uniquely by a surviving property anchor. */
+    private fun locateNodeForProp(root: FdtNode, path: String, propAnchor: String): FdtNode? {
+        var found: FdtNode? = null
+        for (frag in root.children) {
+            val ov = frag.child("__overlay__") ?: continue
+            val n = resolveRel(ov, path) ?: continue
+            if (n.prop(propAnchor) != null) {
+                if (found != null) return found
+                found = n
+            }
+        }
+        return found
+    }
+
+    private fun parseNeighborAnchor(anchor: String): Pair<Set<String>, Set<String>> {
+        if (!anchor.startsWith("prev:") || !anchor.contains("|next:")) return emptySet<String>() to emptySet()
+        val prevPart = anchor.substringAfter("prev:").substringBefore("|next:")
+        val nextPart = anchor.substringAfter("|next:")
+        fun toSet(s: String) = s.split(',').filter { it.isNotEmpty() }.toSet()
+        return toSet(prevPart) to toSet(nextPart)
+    }
+
+    /**
+     * Insertion index for a removed fragment: right before the first fragment matching [nextLabels]
+     * (unique adjacency in the stock order), falling back to just after [prevLabels]. Target labels
+     * survive fragment renumbering, unlike fragment@N names.
+     */
+    private fun insertFragmentByNeighbor(root: FdtNode, prevLabels: Set<String>, nextLabels: Set<String>): Int {
+        if (nextLabels.isNotEmpty()) {
+            val j = root.children.indexOfFirst { c ->
+                c.child("__overlay__") != null && fragmentTargetLabels(root, c.name).any { it in nextLabels }
+            }
+            if (j >= 0) return j
+        }
+        if (prevLabels.isNotEmpty()) {
+            for (i in root.children.indices.reversed()) {
+                val c = root.children[i]
+                if (c.child("__overlay__") == null) continue
+                if (fragmentTargetLabels(root, c.name).any { it in prevLabels }) return i + 1
+            }
+        }
+        return root.children.size
+    }
+
+    /**
+     * Turn every switch in [restoreToggles] back to the factory structure from the embedded
+     * recipes. ADD_* ops are undone by removing what they added; REMOVE_* ops are rebuilt from the
+     * captured factory node/property bytes at their original positions; pruned fixups/symbols/
+     * local_fixups are re-inserted. Idempotent: a second call mutates nothing.
+     */
+    private fun restoreStructure(root: FdtNode, restoreToggles: Set<String>, detailCounts: MutableMap<String, Int>) {
+        for (owner in restoreToggles) {
+            val ops = structOps.filter { it.owner == owner }
+            var count = 0
+            // 1) Undo ADD_* (remove the node/property the ON state had added).
+            for (o in ops) when (o.type) {
+                ReplicaOpType.ADD_PROP -> {
+                    val n = locateNodeForProp(root, o.path, o.name) ?: continue
+                    if (n.props.removeAll { it.name == o.name }) count++
+                }
+                ReplicaOpType.ADD_NODE -> {
+                    val par = locateOverlayParent(root, o.path, o.name) ?: continue
+                    val victim = par.children.firstOrNull { it.name == o.name }
+                    if (victim != null) { par.children.remove(victim); count++ }
+                }
+                else -> {}
+            }
+            // Maps a stock fragment name to the name actually present (renumbering-safe metadata).
+            val fragNameMap = HashMap<String, String>()
+            // Reassign phandles when the target image already uses the stock values (a rebuilt
+            // third-party image reuses 0x42/0x43 for other nodes). Only real references are the
+            // __local_fixups__ offsets in the restored fragment, which are rebased below.
+            val usedPhandles = HashSet<Long>()
+            collectPhandles(root, usedPhandles)
+            val phandleMap = HashMap<Long, Long>()
+            var nextPhandle = (usedPhandles.maxOrNull() ?: 0L) + 1L
+            // 2) Rebuild removed nodes at their original sibling index (ascending).
+            val nodeRestores = ops.filter { it.type == ReplicaOpType.REMOVE_NODE && it.restore?.node != null }
+                .sortedBy { it.restore!!.index }
+            for (o in nodeRestores) {
+                val r = o.restore!!
+                val cut = o.path.lastIndexOf('/')
+                val parentRel = if (cut < 0) "" else o.path.substring(0, cut)
+                val seg = if (cut < 0) o.path else o.path.substring(cut + 1)
+                val par = locateOverlayParent(root, parentRel, r.anchor) ?: continue
+                fragmentNameOfOverlay(root, par)?.let { fragNameMap[o.frag] = it }
+                if (findChildSegment(par, seg) == null) {
+                    val built = buildStockNode(r.node!!)
+                    val ph = built.prop("phandle")
+                    if (ph != null && ph.value.size == 4) {
+                        val old = ph.value.beU32()
+                        if (old in usedPhandles) {
+                            val nw = nextPhandle++
+                            ph.value = u32Bytes(nw)
+                            phandleMap[old] = nw
+                            usedPhandles.add(nw)
+                        } else {
+                            usedPhandles.add(old)
+                        }
+                    }
+                    par.children.add(r.index.coerceIn(0, par.children.size), built); count++
+                }
+            }
+            // 3) Re-add removed properties at their original property index (ascending).
+            val propRestores = ops.filter { it.type == ReplicaOpType.REMOVE_PROP && it.restore?.propB64 != null }
+                .sortedBy { it.restore!!.index }
+            for (o in propRestores) {
+                val r = o.restore!!
+                val n = locateNodeForProp(root, o.path, r.anchor) ?: continue
+                if (n.prop(o.name) == null) {
+                    n.props.add(r.index.coerceIn(0, n.props.size), FdtProperty(o.name, b64(r.propB64!!).copyOf())); count++
+                }
+            }
+            // 4) Re-insert removed fragments (identified by their own target labels).
+            for (o in ops) {
+                if (o.type != ReplicaOpType.REMOVE_FRAGMENT) continue
+                val r = o.restore ?: continue
+                val ownLabels = o.label.split(',').filter { it.isNotEmpty() }.toSet()
+                val stockNode = r.node ?: continue
+                val stockName = stockNode.name
+                val existing = root.children.firstOrNull { frag ->
+                    frag.child("__overlay__") != null && ownLabels.isNotEmpty() &&
+                        fragmentTargetLabels(root, frag.name).any { it in ownLabels }
+                }
+                if (existing != null) { fragNameMap[stockName] = existing.name; continue }
+                val (prevLabels, nextLabels) = parseNeighborAnchor(r.anchor)
+                val at = insertFragmentByNeighbor(root, prevLabels, nextLabels)
+                // A source that renumbered its fragments (e.g. a third-party finished image) may
+                // already occupy the stock name; then use a fresh unique name and rebase the
+                // restored fixups/symbols/local_fixups onto it so they still resolve.
+                val taken = root.children.any { it.name == stockName }
+                val newName = if (!taken) stockName else uniqueFragmentName(root)
+                val builtFrag = buildStockNode(stockNode, newName)
+                remapLocalPhandles(builtFrag, r.localFixup, phandleMap)
+                root.children.add(at.coerceIn(0, root.children.size), builtFrag); count++
+                fragNameMap[stockName] = newName
+            }
+            // 5) Re-add metadata (fixups/symbols/local_fixups) pruned with this owner's removals.
+            applyOwnerMetadata(root, ops, fragNameMap)
+            if (count > 0) detailCounts[owner] = (detailCounts[owner] ?: 0) + 1
+        }
+    }
+
+    private fun fragmentNameOfOverlay(root: FdtNode, overlay: FdtNode): String? =
+        root.children.firstOrNull { it.child("__overlay__") === overlay }?.name
+
+    private fun uniqueFragmentName(root: FdtNode): String {
+        var max = 0
+        val re = Regex("^fragment@(\\d+)$")
+        for (c in root.children) re.find(c.name)?.groupValues?.get(1)?.toIntOrNull()?.let { if (it > max) max = it }
+        var n = max + 1
+        while (root.children.any { it.name == "fragment@$n" }) n++
+        return "fragment@$n"
+    }
+
+    private fun collectPhandles(node: FdtNode, out: MutableSet<Long>) {
+        for (p in node.props) if ((p.name == "phandle" || p.name == "linux,phandle") && p.value.size == 4) out.add(p.value.beU32())
+        for (c in node.children) collectPhandles(c, out)
+    }
+
+    /**
+     * Rewrites the phandle cells flagged by the captured __local_fixups__ subtree so a reassigned
+     * region phandle still points at the restored node. The fixup offsets themselves are unchanged.
+     */
+    private fun remapLocalPhandles(target: FdtNode, lfSpec: ReplicaStockNode?, map: Map<Long, Long>) {
+        if (map.isEmpty() || lfSpec == null) return
+        val lf = buildStockNode(lfSpec)
+        fun rec(t: FdtNode, l: FdtNode) {
+            for (lp in l.props) {
+                val tp = t.prop(lp.name) ?: continue
+                if (lp.value.size % 4 != 0) continue
+                var arr = tp.value.copyOf(); var changed = false
+                for (off in lp.value.u32s().map { it.toInt() }) {
+                    if (off < 0 || off + 4 > arr.size) continue
+                    val nv = map[arr.beU32(off)] ?: continue
+                    System.arraycopy(u32Bytes(nv), 0, arr, off, 4); changed = true
+                }
+                if (changed) tp.value = arr
+            }
+            for (lc in l.children) {
+                val tc = t.child(lc.name) ?: continue
+                rec(tc, lc)
+            }
+        }
+        rec(target, lf)
+    }
+
+    private fun rebaseEntry(entry: String, nameMap: Map<String, String>): String {
+        for ((stock, actual) in nameMap) {
+            val pre = "/$stock"
+            if (entry == pre || entry.startsWith("$pre/") || entry.startsWith("$pre:")) {
+                return "/$actual" + entry.substring(pre.length)
+            }
+        }
+        return entry
+    }
+
+    /** Rewrites fragment@N path prefixes in a fixups/symbols value after a rename. */
+    private fun rebaseMetaValue(value: ByteArray, nameMap: Map<String, String>): ByteArray {
+        if (nameMap.isEmpty()) return value.copyOf()
+        val text = value.decodeToString().trimEnd('\u0000')
+        val entries = text.split('\u0000').filter { it.isNotEmpty() }
+        if (entries.isEmpty()) return value.copyOf()
+        return (entries.map { rebaseEntry(it, nameMap) }.joinToString("\u0000") + "\u0000").toByteArray(Charsets.US_ASCII)
+    }
+
+    private fun applyOwnerMetadata(root: FdtNode, ops: List<ReplicaStructOp>, nameMap: Map<String, String>) {
+        val carriers = ops.mapNotNull { it.restore }.filter {
+            it.fixups.isNotEmpty() || it.symbols.isNotEmpty() || it.localFixup != null
+        }
+        if (carriers.isEmpty()) return
+        val fx = root.child("__fixups__")
+        val sy = root.child("__symbols__")
+        val lf = root.child("__local_fixups__")
+        for (r in carriers) {
+            if (fx != null) for (m in r.fixups) mergeMetaProp(fx, m, rebaseMetaValue(b64(m.valueB64), nameMap))
+            if (sy != null) for (m in r.symbols) mergeMetaProp(sy, m, rebaseMetaValue(b64(m.valueB64), nameMap))
+            val fix = r.localFixup
+            if (lf != null && fix != null) {
+                val actualName = nameMap[fix.name] ?: fix.name
+                if (lf.child(actualName) == null) {
+                    lf.children.add(r.localFixupIndex.coerceIn(0, lf.children.size), buildStockNode(fix, actualName))
+                }
+            }
+        }
+    }
+
+    private fun mergeMetaProp(container: FdtNode, m: ReplicaMetaProp, value: ByteArray) {
+        val existing = container.prop(m.name)
+        if (existing == null) {
+            container.props.add(m.index.coerceIn(0, container.props.size), FdtProperty(m.name, value.copyOf()))
+        } else {
+            val orig = value.decodeToString().trimEnd('\u0000').split('\u0000').filter { it.isNotEmpty() }
+            val cur = existing.value.decodeToString().trimEnd('\u0000').split('\u0000').filter { it.isNotEmpty() }.toMutableList()
+            var changed = false
+            for (e in orig) if (e !in cur) { cur.add(e); changed = true }
+            if (changed) existing.value = (cur.joinToString("\u0000") + "\u0000").toByteArray(Charsets.US_ASCII)
+        }
     }
 
     private fun findNodeByPath(root: FdtNode, pathStr: String): FdtNode? {

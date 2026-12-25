@@ -143,4 +143,28 @@ class FastChargePlanTest {
         assertTrue(official.changes.isEmpty())
         assertArrayEquals(stock.image.entries[2].dtBytes, official.patchedDtbo.let { Engine.loadFromBytes("same.img", it).image.entries[2].dtBytes })
     }
+
+    @Test
+    fun turningOffStructuralTogglesOnFinishedImageRestoresFactoryStructure() {
+        if (!productFile.isFile) return
+        val img = Engine.loadFromBytes("finished.img", productFile.readBytes())
+        val baseline = FastChargeEditor.detectConfig(Engine.inspectEntry(img, 2))
+        assertEquals(FastChargeEditor.toggles.size, baseline.toggles.size)
+        val revert = FastChargeConfig(
+            values = FastChargeEditor.controls.associate { it.id to 0 },
+            toggles = emptyMap(),
+            restoreToggles = FastChargeEditor.toggles.map { it.id }.toSet(),
+        )
+        // refresh stays at the image's own 175Hz so only the structural restore is under test.
+        val plan = Engine.buildPlan(img, 2, false, null, 175, panel, battery, revert)
+        assertTrue("restore changes must be reported", plan.changes.any { it.property.startsWith("restore:") })
+        val out = Engine.loadFromBytes("restored.img", plan.patchedDtbo)
+        val blob = FdtBlob.parse(out.image.entries[2].dtBytes)
+        val detected = FastChargeEditor.detectConfig(blob)
+        assertTrue("all structural switches read back off", detected.toggles.isEmpty())
+        assertTrue("all levels read back factory", detected.values.isEmpty())
+        for (i in img.image.entries.indices) if (i != 2) {
+            assertArrayEquals("entry #$i must stay byte-identical", img.image.entries[i].dtBytes, out.image.entries[i].dtBytes)
+        }
+    }
 }

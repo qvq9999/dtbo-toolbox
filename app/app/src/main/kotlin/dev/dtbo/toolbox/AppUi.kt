@@ -1,11 +1,14 @@
 package dev.dtbo.toolbox
 
 import android.Manifest
+import android.app.Activity
+import android.graphics.BitmapFactory
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -16,7 +19,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
@@ -38,28 +44,48 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -69,6 +95,9 @@ import dev.dtbo.core.FastChargeConfig
 import dev.dtbo.core.FastChargeEditor
 import dev.dtbo.core.PowerEditor
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import io.github.suqi8.coui.kmp.basic.BasicComponent
 import io.github.suqi8.coui.kmp.basic.Button
 import io.github.suqi8.coui.kmp.basic.ButtonDefaults
@@ -82,6 +111,7 @@ import io.github.suqi8.coui.kmp.basic.Scaffold
 import io.github.suqi8.coui.kmp.basic.Slider
 import io.github.suqi8.coui.kmp.basic.Switch
 import io.github.suqi8.coui.kmp.basic.Text
+import io.github.suqi8.coui.kmp.basic.TextField
 import io.github.suqi8.coui.kmp.basic.TopAppBar
 import io.github.suqi8.coui.kmp.icon.COUIIcons
 import io.github.suqi8.coui.kmp.icon.extended.Backup
@@ -220,6 +250,8 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
             }
             UpdateDialog(state)
             ChangelogDialog(state)
+            DisplayModeDialog(state)
+            RefreshTestDialog(state)
         }
     }
 }
@@ -480,6 +512,19 @@ private fun OverviewPage(state: AppState, onPick: () -> Unit) {
             modifier = Modifier.weight(1f), enabled = !state.busy, onClick = onPick,
         )
     }
+    Spacer(Modifier.height(9.dp))
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+        ActionTile(
+            icon = COUIIcons.ScreenCapture, title = "显示模式", subtitle = "刷新率 · 分辨率", tint = AccentSky,
+            modifier = Modifier.weight(1f), enabled = !state.busy,
+            onClick = { state.openDisplayModeDialog() },
+        )
+        ActionTile(
+            icon = COUIIcons.Refresh, title = "刷新率测试", subtitle = "当前实测 FPS", tint = AccentAmber,
+            modifier = Modifier.weight(1f), enabled = !state.busy,
+            onClick = { state.openRefreshTestDialog() },
+        )
+    }
 
     val img = state.image
     SectionHeader("当前镜像")
@@ -531,6 +576,10 @@ private fun friendlyName(c: Change): String {
     if (c.property.startsWith("struct:")) {
         val id = c.property.removePrefix("struct:")
         return FastChargeEditor.toggleLabel(id) ?: "配套结构项"
+    }
+    if (c.property.startsWith("restore:")) {
+        val id = c.property.removePrefix("restore:")
+        return "恢复 " + (FastChargeEditor.toggleLabel(id) ?: "配套结构项")
     }
     return when {
         c.module == "风驰" -> "风驰类型节点"
@@ -626,7 +675,7 @@ private fun ModifyPage(state: AppState) {
     Spacer(Modifier.height(8.dp))
     var fastTab by remember { mutableStateOf("wired") }
     val fc = state.fastChargeConfig
-    val fcCount = fc.values.size + fc.toggles.count { it.value }
+    val fcCount = fc.values.size + fc.toggles.count { it.value } + fc.restoreToggles.size
     FeatureCard(
         title = "快充自定义",
         subtitle = when {
@@ -678,25 +727,71 @@ private fun ModifyPage(state: AppState) {
         title = "屏幕超频", subtitle = when {
             !rs.found -> "未识别到活动面板节点"
             !rs.whitelisted -> "仅适配 AB849 P1 A0022（当前面板未匹配）"
-            state.refreshTargetHz == 0 -> "AB849 P1 A0022 · 120Hz 默认，可选 144/165/175"
+            state.refreshTargetHz == 0 -> "AB849 P1 A0022 · 120Hz 默认，可选 144/165/175 或自定义 121–175"
             else -> "AB849 P1 A0022 · 已选 ${state.refreshTargetHz}Hz 扩展档位"
         },
         icon = COUIIcons.ScreenCapture, tint = AccentSky,
         trailing = { Pill(if (state.refreshTargetHz == 0) "默认" else "${state.refreshTargetHz}Hz", if (state.refreshTargetHz == 0) cs.labelSecondary else AccentAmber) },
     ) {
+        var customField by remember { mutableStateOf(TextFieldValue(if (state.refreshTargetHz in 121..175) state.refreshTargetHz.toString() else "")) }
+        var invalidSubmit by remember { mutableStateOf(false) }
+        val customVal = customField.text.toIntOrNull()
+        val customValid = customVal != null && customVal in 121..175
+        fun commitCustom(showError: Boolean): Boolean {
+            val v = customVal
+            return if (v != null && v in 121..175) {
+                state.updateRefreshTarget(v)
+                invalidSubmit = false
+                true
+            } else {
+                invalidSubmit = showError
+                false
+            }
+        }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             for (hz in listOf(0, 144, 165, 175)) {
                 ActionButton(
                     if (hz == 0) "默认" else "${hz}Hz", modifier = Modifier.weight(1f), enabled = !state.busy && canOc,
                     style = if (state.refreshTargetHz == hz) "primary" else "soft",
-                    onClick = { state.updateRefreshTarget(if (state.refreshTargetHz == hz && hz != 0) 0 else hz) },
+                    onClick = {
+                        val next = if (state.refreshTargetHz == hz && hz != 0) 0 else hz
+                        state.updateRefreshTarget(next)
+                        customField = TextFieldValue(if (next in 121..175) next.toString() else "")
+                        invalidSubmit = false
+                    },
                 )
             }
         }
-        Text(
-            if (canOc) "120Hz 为默认；144/165/175 为第三方扩展值，再次点击已选档位恢复默认。可能黑屏，请先备份。" else "屏幕超频仅适配面板 AB849 P1 A0022。",
-            style = COUITheme.textStyles.bodyXS, color = if (state.refreshTargetHz != 0) AccentAmber else cs.labelSecondary, modifier = Modifier.padding(top = 6.dp),
-        )
+        if (canOc) {
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextField(
+                    value = customField,
+                    onValueChange = { raw ->
+                        val digits = raw.text.filter { it.isDigit() }.take(3)
+                        val pos = raw.text.take(raw.selection.start.coerceIn(0, raw.text.length)).count { it.isDigit() }.coerceIn(0, digits.length)
+                        customField = TextFieldValue(digits, selection = TextRange(pos))
+                        invalidSubmit = false
+                    },
+                    modifier = Modifier.weight(1f).onFocusChanged { f ->
+                        if (!f.isFocused && customField.text.isNotBlank()) commitCustom(false)
+                    },
+                    label = "自定义 121–175 Hz",
+                    singleLine = true,
+                    minHeight = 40.dp,
+                    isError = invalidSubmit && !customValid,
+                    enabled = !state.busy,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { commitCustom(true) }),
+                )
+                Spacer(Modifier.width(8.dp))
+                ActionButton("应用", enabled = !state.busy && customValid, style = "soft", onClick = { commitCustom(true) })
+            }
+        } else {
+            Text(
+                "屏幕超频仅适配面板 AB849 P1 A0022。",
+                style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.padding(top = 6.dp),
+            )
+        }
     }
 
     SectionHeader("改动预览", if (state.plan != null) "${state.changes.size} 项" else null)
@@ -1295,6 +1390,268 @@ private fun ChangelogDialog(state: AppState) {
                 }
                 Spacer(Modifier.height(14.dp))
                 ActionButton("知道了", modifier = Modifier.fillMaxWidth(), style = "primary", onClick = { state.dismissChangelog() })
+            }
+        }
+    }
+}
+
+// ---- Runtime display mode selector + refresh-rate test --------------------------------------
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is android.content.ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+@Composable
+private fun DisplayModeDialog(state: AppState) {
+    val visible = state.displayModeDialogVisible
+    val cs = COUITheme.colorScheme
+    BackHandler(enabled = visible) { }
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(140)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        val scale by animateFloatAsState(
+            targetValue = if (visible) 1f else 0.94f,
+            animationSpec = tween(220, easing = FastOutSlowInEasing),
+            label = "displayModeDialogScale",
+        )
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            // Scrim consumes taps: the window closes only through its explicit close button.
+            Box(
+                modifier = Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.42f))
+                    .pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent().changes.forEach { it.consume() } } } },
+            )
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).graphicsLayer { scaleX = scale; scaleY = scale },
+                cornerRadius = 20.dp, insideMargin = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconBubble(COUIIcons.ScreenCapture, AccentSky)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("选择刷新率与分辨率", style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                val current = state.appliedDisplayOption ?: state.displayModes.firstOrNull { it.modeId == state.currentDisplayModeId }
+                Text(
+                    current?.let { "当前：${it.label}" } ?: "当前：未知",
+                    style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.Medium), color = cs.primary,
+                )
+                Spacer(Modifier.height(6.dp))
+                Column(Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                    if (state.displayModes.isEmpty()) {
+                        Text("未读取到显示模式（部分设备只暴露一个固定模式）。", style = COUITheme.textStyles.bodyS, color = cs.labelSecondary)
+                    }
+                    state.displayModes.forEach { opt ->
+                        val selected = state.appliedDisplayOption?.let { a ->
+                            a.width == opt.width && a.height == opt.height && Math.abs(a.refreshRate - opt.refreshRate) < 0.5f
+                        } ?: (opt.modeId == state.currentDisplayModeId)
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) cs.primary.copy(alpha = 0.12f) else Color.Transparent)
+                                .clickable(enabled = !state.displayBusy) { state.applyDisplayMode(opt) }
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(opt.label, style = COUITheme.textStyles.bodyM, color = if (selected) cs.primary else cs.labelPrimary, modifier = Modifier.weight(1f))
+                            if (selected) Pill("当前", cs.primary) else Text("切换", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary)
+                        }
+                    }
+                }
+                state.displayMessage?.let { msg ->
+                    val err = msg.startsWith("切换失败") || msg.startsWith("读取")
+                    Text(msg, style = COUITheme.textStyles.bodyXS, color = if (err) cs.error else cs.primary, modifier = Modifier.padding(top = 8.dp))
+                }
+                Spacer(Modifier.height(12.dp))
+                ActionButton("关闭", modifier = Modifier.fillMaxWidth(), style = "primary", onClick = { state.dismissDisplayModeDialog() })
+            }
+        }
+    }
+}
+
+private fun DrawScope.drawBladeFan(center: Offset, radius: Float, angleDeg: Float) {
+    drawCircle(
+        brush = Brush.radialGradient(
+            colors = listOf(BrandTealLight.copy(alpha = 0.14f), Color.Transparent),
+            center = center, radius = radius * 1.3f,
+        ),
+        radius = radius * 1.3f, center = center,
+    )
+    drawCircle(color = Color(0xFF1E293B), radius = radius, center = center)
+    drawCircle(color = Color(0xFF64748B).copy(alpha = 0.6f), radius = radius, center = center, style = Stroke(width = 1.dp.toPx()))
+    val bladeD = radius * 1.78f
+    val topLeft = Offset(center.x - bladeD * 0.5f, center.y - bladeD * 0.5f)
+    val bladeSize = androidx.compose.ui.geometry.Size(bladeD, bladeD)
+    for (i in 0 until 5) {
+        drawArc(
+            color = if (i == 0) Color(0xFF2DD4BF) else Color(0xFF8FA8BC),
+            startAngle = angleDeg - 90f + i * 72f,
+            sweepAngle = 44f,
+            useCenter = true,
+            topLeft = topLeft,
+            size = bladeSize,
+        )
+    }
+    drawCircle(color = Color(0xFF0F172A), radius = radius * 0.34f, center = center)
+    drawCircle(color = Color(0xFF94A3B8), radius = radius * 0.34f, center = center, style = Stroke(width = 1.5.dp.toPx()))
+    drawCircle(color = Color(0xFF64748B), radius = radius * 0.18f, center = center)
+}
+
+@Composable
+private fun RefreshTestDialog(state: AppState) {
+    val visible = state.refreshTestDialogVisible
+    val cs = COUITheme.colorScheme
+    val view = LocalView.current
+    var measuredFps by remember { mutableStateOf(0f) }
+    var peakFps by remember { mutableStateOf(0f) }
+    var fanAngle by remember { mutableStateOf(0f) }
+
+    BackHandler(enabled = visible) { }
+    DisposableEffect(visible) {
+        val activity = view.context.findActivity()
+        if (visible) activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { if (visible) activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+    LaunchedEffect(visible) {
+        if (!visible) return@LaunchedEffect
+        measuredFps = 0f
+        peakFps = 0f
+        fanAngle = 0f
+        val dm = view.context.getSystemService(android.hardware.display.DisplayManager::class.java)
+        val stepDeg = 3f
+        val recent = ArrayDeque<Long>()
+        var startNs = 0L
+        var lastFrameNs = 0L
+        var lastRateCheckNs = 0L
+        var lastEarlyNs = 0L
+        var modeHz = 0f
+        var winStartNs = 0L
+        var winCount = 0
+        var winSumNs = 0L
+        while (isActive) {
+            val now = withFrameNanos { it }
+            if (startNs == 0L) {
+                startNs = now
+                winStartNs = now
+            }
+            fanAngle = (fanAngle + stepDeg) % 360f
+
+            if (lastRateCheckNs == 0L || now - lastRateCheckNs >= 500_000_000L) {
+                lastRateCheckNs = now
+                val hz = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.mode?.refreshRate ?: 0f
+                if (modeHz > 0f && kotlin.math.abs(hz - modeHz) > 0.5f) {
+                    winStartNs = now
+                    winCount = 0
+                    winSumNs = 0L
+                    recent.clear()
+                    lastFrameNs = 0L
+                }
+                if (hz > 0f) modeHz = hz
+            }
+
+            if (now < startNs + 200_000_000L) {
+                lastFrameNs = System.nanoTime()
+                winStartNs = now
+            } else {
+                val execNs = System.nanoTime()
+                if (lastFrameNs > 0L) {
+                    val dt = execNs - lastFrameNs
+                    if (dt in 1_000_000L..200_000_000L) {
+                        winCount++
+                        winSumNs += dt
+                        recent.addLast(dt)
+                        if (recent.size > 40) recent.removeFirst()
+                    }
+                }
+                lastFrameNs = execNs
+                if (now - winStartNs >= 1_000_000_000L) {
+                    val w = FpsEstimator.capped(FpsEstimator.windowFps(winCount, winSumNs), modeHz)
+                    if (w > peakFps) peakFps = w
+                    winStartNs = now
+                    winCount = 0
+                    winSumNs = 0L
+                }
+                if (now - lastEarlyNs >= 200_000_000L && recent.size >= 8) {
+                    lastEarlyNs = now
+                    val live = FpsEstimator.capped(FpsEstimator.earlyFps(recent.toList()), modeHz)
+                    if (live > 0f) measuredFps = live
+                }
+            }
+        }
+    }
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(140)),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        val scale by animateFloatAsState(
+            targetValue = if (visible) 1f else 0.94f,
+            animationSpec = tween(220, easing = FastOutSlowInEasing),
+            label = "refreshTestDialogScale",
+        )
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.42f))
+                    .pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent().changes.forEach { it.consume() } } } },
+            )
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).graphicsLayer { scaleX = scale; scaleY = scale },
+                cornerRadius = 20.dp, insideMargin = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconBubble(COUIIcons.Refresh, AccentSky)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("刷新率测试", style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary)
+                    }
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(
+                            if (measuredFps > 0f) String.format(java.util.Locale.US, "%.1f Hz", measuredFps) else "-- Hz",
+                            style = COUITheme.textStyles.headlineL.copy(fontWeight = FontWeight.Bold),
+                            color = cs.primary,
+                        )
+                        if (peakFps > 0f) {
+                            Text(
+                                "峰值 ${String.format(java.util.Locale.US, "%.1f", peakFps)}",
+                                style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Box(
+                    Modifier.fillMaxWidth().height(248.dp).clip(RoundedCornerShape(18.dp))
+                        .background(Brush.linearGradient(listOf(Color(0xFF0A1B2C), Color(0xFF103544), Color(0xFF0D2836)))),
+                ) {
+                    Canvas(Modifier.fillMaxSize()) {
+                        drawRoundRect(
+                            color = cs.primary.copy(alpha = 0.45f),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(18.dp.toPx()),
+                            style = Stroke(width = 1.dp.toPx()),
+                        )
+                        drawBladeFan(
+                            center = Offset(size.width * 0.5f, size.height * 0.5f),
+                            radius = size.height * 0.40f,
+                            angleDeg = fanAngle,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                val current = state.displayModes.firstOrNull { it.modeId == state.currentDisplayModeId }
+                Text(
+                    current?.let { "当前显示模式：${it.width}×${it.height}@${formatRefreshRate(it.refreshRate)}" } ?: "当前显示模式：未知",
+                    style = COUITheme.textStyles.bodyS, color = cs.labelSecondary,
+                    modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+                Spacer(Modifier.height(14.dp))
+                ActionButton("关闭", modifier = Modifier.fillMaxWidth(), style = "primary", onClick = { state.dismissRefreshTestDialog() })
             }
         }
     }

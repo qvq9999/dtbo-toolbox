@@ -105,4 +105,45 @@ class DisplayRestoreTest {
         for (i in originalTimings.indices) timingNodesSemanticallyEqual(actualTimings[i], originalTimings[i])
         assertTrue(restored.prop(ReplicaDisplayStockData.BACKLIGHT_CHECK_DISABLE) == null)
     }
+
+    @Test
+    fun custom170BuildsInterpolatedTimingAndReverts() {
+        assumeTrue("stock fixture absent", stockFile.exists())
+        val blob = read(stockFile) ?: return
+        val changes = ArrayList<Change>()
+        assertEquals(5, DisplayEditor.overclock(blob, panel, 170, changes, autoDiscover = true))
+        assertEquals(170, DisplayEditor.currentRefreshHz(blob, panel))
+        val p = DisplayEditor.activePanel(blob, panel)!!
+        val nodes = p.child(timings)!!.children
+        assertEquals(
+            listOf("timing@sa_fhd_170", "timing@sa_fhd_165", "timing@sa_fhd_144", "timing@sa_fhd_90", "timing@sa_fhd_120"),
+            nodes.map { it.name },
+        )
+        val custom = nodes.first { it.name == "timing@sa_fhd_170" }
+        assertEquals(170L, custom.prop("qcom,mdss-dsi-panel-framerate")!!.value.beU32())
+        assertEquals(1_565_600_000L, custom.prop("qcom,mdss-dsi-panel-clockrate")!!.value.beU32())
+        assertEquals(listOf(170L, 10L, 1L), custom.prop("oplus,adfr-min-fps-mapping-table")!!.value.u32s())
+        val cells = nodes.mapNotNull { it.prop("cell-index")?.value?.takeIf { v -> v.size == 4 }?.beU32() }
+        assertEquals(cells.size, cells.toSet().size, "cell-index must stay unique")
+
+        val again = ArrayList<Change>()
+        assertEquals(5, DisplayEditor.overclock(blob, panel, 170, again, autoDiscover = true))
+        assertTrue(again.isEmpty(), "custom apply must be idempotent")
+
+        val back = ArrayList<Change>()
+        assertEquals(3, DisplayEditor.restoreStock(blob, panel, back, autoDiscover = true))
+        assertEquals(0, DisplayEditor.currentRefreshHz(blob, panel))
+        assertEquals(
+            listOf("timing@sa_fhd_60", "timing@sa_fhd_120", "timing@oa_fhd_120"),
+            DisplayEditor.activePanel(blob, panel)!!.child(timings)!!.children.map { it.name },
+        )
+    }
+
+    @Test
+    fun overclockRejectsOutOfRange() {
+        assumeTrue("stock fixture absent", stockFile.exists())
+        val blob = read(stockFile) ?: return
+        assertTrue(runCatching { DisplayEditor.overclock(blob, panel, 176, ArrayList(), autoDiscover = true) }.isFailure)
+        assertTrue(runCatching { DisplayEditor.overclock(blob, panel, 119, ArrayList(), autoDiscover = true) }.isFailure)
+    }
 }

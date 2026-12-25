@@ -3,10 +3,12 @@ package dev.dtbo.toolbox
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.Display
 import androidx.core.content.FileProvider
 import androidx.compose.foundation.ScrollState
 import androidx.compose.runtime.getValue
@@ -38,11 +40,28 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.Locale
 import java.util.UUID
 
 data class ExternalFlash(
     val name: String, val bytes: ByteArray, val sha256: String, val entries: Int,
 )
+
+/** One runtime display mode exposed by the panel (resolution + refresh rate). */
+data class DisplayModeOption(
+    val modeId: Int,
+    val sfModeId: Int,
+    val width: Int,
+    val height: Int,
+    val refreshRate: Float,
+) {
+    val label: String get() = "${width}×${height} · ${formatRefreshRate(refreshRate)}"
+}
+
+fun formatRefreshRate(hz: Float): String {
+    val r = Math.round(hz.toDouble())
+    return if (Math.abs(hz - r) < 0.05) "${r}Hz" else String.format(Locale.US, "%.2fHz", hz)
+}
 
 private data class EntryDerived(
     val thresholds: List<NamedU32>,
@@ -111,6 +130,21 @@ class AppState(val context: Context) {
     var fastChargeSupported by mutableStateOf(false)
         private set
     var refreshSupport by mutableStateOf(DisplayEditor.RefreshSupport(null, false, false, false))
+    // Runtime display-mode selector + refresh-rate test (overview quick actions).
+    var displayModes by mutableStateOf<List<DisplayModeOption>>(emptyList())
+        private set
+    var currentDisplayModeId by mutableStateOf(-1)
+        private set
+    var displayMessage by mutableStateOf<String?>(null)
+        private set
+    var displayBusy by mutableStateOf(false)
+        private set
+    var appliedDisplayOption by mutableStateOf<DisplayModeOption?>(null)
+        private set
+    var displayModeDialogVisible by mutableStateOf(false)
+        private set
+    var refreshTestDialogVisible by mutableStateOf(false)
+        private set
     var hmbirdScan by mutableStateOf<HmbirdScan?>(null)
     var thresholds by mutableStateOf<List<NamedU32>>(emptyList())
     var plan by mutableStateOf<PatchPlan?>(null)
@@ -412,6 +446,7 @@ class AppState(val context: Context) {
         outState.putInt(KEY_BUNDLE_REFRESH, refreshTargetHz)
         outState.putString(KEY_BUNDLE_FAST_VALUES, fastChargeConfig.values.entries.joinToString(",") { "${it.key}:${it.value}" })
         outState.putString(KEY_BUNDLE_FAST_TOGGLES, fastChargeConfig.toggles.filterValues { it }.keys.joinToString(","))
+        outState.putString(KEY_BUNDLE_FAST_RESTORE, fastChargeConfig.restoreToggles.joinToString(","))
     }
 
     private suspend fun restoreSavedSession(saved: Bundle): Boolean {
@@ -510,7 +545,7 @@ class AppState(val context: Context) {
                 .coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
             shutdownTouched = restored.getBoolean(KEY_BUNDLE_SHUTDOWN_TOUCHED, shutdownTarget != shutdownBaseline)
             val canOc = refreshSupport.found && refreshSupport.has120 && refreshSupport.whitelisted
-            refreshTargetHz = restored.getInt(KEY_BUNDLE_REFRESH, 0).takeIf { it in setOf(120, 144, 165, 175) && canOc }?.takeIf { it != 120 } ?: 0
+            refreshTargetHz = restored.getInt(KEY_BUNDLE_REFRESH, 0).takeIf { it in 120..175 && canOc }?.takeIf { it != 120 } ?: 0
             val rawValues = HashMap<String, Int>()
             for (part in restored.getString(KEY_BUNDLE_FAST_VALUES, "").orEmpty().split(',')) {
                 val kv = part.split(':')
@@ -519,7 +554,9 @@ class AppState(val context: Context) {
             }
             val rawToggles = restored.getString(KEY_BUNDLE_FAST_TOGGLES, "").orEmpty()
                 .split(',').filter { FastChargeEditor.isValidToggle(it) }.associateWith { true }
-            fastChargeConfig = FastChargeConfig(rawValues, rawToggles)
+            val rawRestore = restored.getString(KEY_BUNDLE_FAST_RESTORE, "").orEmpty()
+                .split(',').filter { FastChargeEditor.isValidToggle(it) }.toSet()
+            fastChargeConfig = FastChargeConfig(rawValues, rawToggles, rawRestore)
         }
         resetWriteConfirmations()
         val recognizedPanels = refreshSupport.profiles.joinToString("/").ifEmpty { device.panelName ?: "-" }
@@ -589,7 +626,7 @@ class AppState(val context: Context) {
         schedulePlan()
     }
     fun updateRefreshTarget(hz: Int) {
-        if (busy || hz !in setOf(0, 120, 144, 165, 175)) return
+        if (busy || !(hz == 0 || hz in 120..175)) return
         refreshTargetHz = if (hz == 120) 0 else hz
         schedulePlan()
     }
@@ -607,9 +644,19 @@ class AppState(val context: Context) {
     }
     fun setFastChargeToggle(id: String, on: Boolean) {
         if (busy || !FastChargeEditor.isValidToggle(id)) return
-        val next = fastChargeConfig.toggles.toMutableMap()
-        if (on) next[id] = true else next.remove(id)
-        fastChargeConfig = fastChargeConfig.copy(toggles = next)
+        val baseOn = fastChargeBaseline.toggles[id] == true
+        val nextToggles = fastChargeConfig.toggles.toMutableMap()
+        val nextRestore = fastChargeConfig.restoreToggles.toMutableSet()
+        if (on) {
+            nextToggles[id] = true
+            nextRestore.remove(id)
+        } else {
+            nextToggles.remove(id)
+            // Baseline already had it applied → turning OFF must rebuild factory data; a factory
+            // baseline simply stays off (nothing to restore).
+            if (baseOn) nextRestore.add(id) else nextRestore.remove(id)
+        }
+        fastChargeConfig = fastChargeConfig.copy(toggles = nextToggles, restoreToggles = nextRestore)
         schedulePlan()
     }
     fun resetFastCharge() {
@@ -617,6 +664,102 @@ class AppState(val context: Context) {
         fastChargeConfig = fastChargeBaseline
         schedulePlan()
     }
+
+    // ---- Runtime display mode selector + refresh-rate test ----------------------------------
+    private suspend fun reloadDisplayModes() {
+        try {
+            val dm = context.getSystemService(DisplayManager::class.java)
+            val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
+            val dm2 = context.resources.displayMetrics
+            val cur = display.mode
+            val fallbackW = if (cur.physicalWidth > 0) cur.physicalWidth else dm2.widthPixels
+            val fallbackH = if (cur.physicalHeight > 0) cur.physicalHeight else dm2.heightPixels
+            // dumpsys display carries the SurfaceFlinger mode id (sfModeId) that
+            // `service call SurfaceFlinger 1035` needs; DisplayManager.Mode does not expose it.
+            val dump = withContext(Dispatchers.IO) { Engine.su("dumpsys display", 25).text }
+            val byDmId = LinkedHashMap<Int, DisplayModeOption>()
+            val re = Regex("mMode=\\{id=(\\d+)[^}]*?sfModeId=(-?\\d+)[^}]*?width=(\\d+)[^}]*?height=(\\d+)[^}]*?fps=([\\d.]+)")
+            for (m in re.findAll(dump)) {
+                val dmId = m.groupValues[1].toIntOrNull() ?: continue
+                val sfId = m.groupValues[2].toIntOrNull() ?: -1
+                val w = m.groupValues[3].toIntOrNull() ?: continue
+                val h = m.groupValues[4].toIntOrNull() ?: continue
+                val fps = m.groupValues[5].toFloatOrNull() ?: continue
+                byDmId[dmId] = DisplayModeOption(dmId, sfId, w, h, fps)
+            }
+            if (byDmId.isNotEmpty()) {
+                displayModes = byDmId.values.sortedWith(compareBy({ it.width.toLong() * it.height }, { it.refreshRate }))
+            } else {
+                val seen = HashSet<Triple<Int, Int, Int>>()
+                val modes = ArrayList<DisplayModeOption>()
+                for (m in display.supportedModes) {
+                    val w = if (m.physicalWidth > 0) m.physicalWidth else fallbackW
+                    val h = if (m.physicalHeight > 0) m.physicalHeight else fallbackH
+                    if (seen.add(Triple(w, h, Math.round(m.refreshRate * 100f)))) {
+                        modes.add(DisplayModeOption(m.modeId, -1, w, h, m.refreshRate))
+                    }
+                }
+                displayModes = modes.sortedWith(compareBy({ it.width.toLong() * it.height }, { it.refreshRate }))
+            }
+            val active = Regex("mActiveModeId=(\\d+)").find(dump)?.groupValues?.get(1)?.toIntOrNull()
+            currentDisplayModeId = active ?: cur.modeId
+        } catch (e: Exception) {
+            displayMessage = "读取显示模式失败：${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    fun refreshDisplayModes() { scope.launch { reloadDisplayModes() } }
+
+    suspend fun reloadDisplayModesNow() { reloadDisplayModes() }
+
+    fun openDisplayModeDialog() {
+        if (busy) return
+        displayMessage = null
+        displayModeDialogVisible = true
+        scope.launch { reloadDisplayModes() }
+    }
+
+    fun dismissDisplayModeDialog() { displayModeDialogVisible = false }
+
+    /**
+     * 系统级切换：`service call SurfaceFlinger 1035 i32 <sfModeId>` 真正切换面板模式（分辨率+刷新率），
+     * 再成对写 system 与 ColorOS 的 secure `oplus_customize_*` 刷新率键；命令经 root 执行。
+     */
+    fun applyDisplayMode(option: DisplayModeOption) {
+        if (displayBusy) return
+        displayBusy = true
+        displayMessage = "正在切换系统显示…"
+        scope.launch {
+            val hz = String.format(Locale.US, "%.3f", option.refreshRate)
+            val sb = StringBuilder()
+            if (option.sfModeId >= 0) sb.append("service call SurfaceFlinger 1035 i32 ${option.sfModeId} >/dev/null 2>&1; ")
+            sb.append("settings put system peak_refresh_rate $hz; settings put system min_refresh_rate $hz; ")
+            sb.append("settings put secure oplus_customize_peak_refresh_rate $hz; settings put secure oplus_customize_min_refresh_rate $hz; ")
+            sb.append("settings put secure oplus_customize_screen_refresh_rate 0; ")
+            sb.append("cmd display set-user-preferred-display-mode ${option.width} ${option.height} $hz 2>/dev/null; true")
+            val r = withContext(Dispatchers.IO) { Engine.su(sb.toString(), 30) }
+            withContext(Dispatchers.IO) { runCatching { Thread.sleep(650) } }
+            reloadDisplayModes()
+            displayBusy = false
+            if (r.ok) {
+                appliedDisplayOption = option
+                displayMessage = "已切换：${option.label}"
+                log("显示模式：SurfaceFlinger 1035 sf=${option.sfModeId} ${option.label}")
+            } else {
+                displayMessage = "切换失败：${r.err.trim().ifEmpty { r.text.trim() }.ifEmpty { "退出码 ${r.exit}" }}（需要 root）"
+                log("显示模式切换失败：${r.err.trim().take(160)}")
+            }
+        }
+    }
+
+    fun openRefreshTestDialog() {
+        if (busy) return
+        displayMessage = null
+        refreshTestDialogVisible = true
+        scope.launch { reloadDisplayModes() }
+    }
+
+    fun dismissRefreshTestDialog() { refreshTestDialogVisible = false }
 
     fun checkUpdate(force: Boolean = false) {
         if (updateState is UpdateUiState.Checking) return
@@ -1140,6 +1283,7 @@ class AppState(val context: Context) {
         const val KEY_BUNDLE_REFRESH = "dtbo_session_refresh"
         const val KEY_BUNDLE_FAST_VALUES = "dtbo_session_fast_values"
         const val KEY_BUNDLE_FAST_TOGGLES = "dtbo_session_fast_toggles"
+        const val KEY_BUNDLE_FAST_RESTORE = "dtbo_session_fast_restore"
         const val KEY_UPDATE_LAST_CHECK = "update_last_check_ms"
         const val KEY_UPDATE_IGNORED_TAG = "update_ignored_tag"
         const val KEY_BUNDLE_TAB = "dtbo_session_tab"

@@ -12,6 +12,21 @@ object Changelog {
 
     val history: List<ReleaseNotes> = listOf(
         ReleaseNotes(
+            version = "0.4.0",
+            code = 4,
+            date = "2026-12-25",
+            features = listOf(
+                "快充配套结构开关支持关闭回退原厂：成品或已应用镜像关闭开关时，按内嵌原厂数据精确还原被删节点、属性与 modem_pas 片段",
+                "总览新增「显示模式」：手动选择并系统级真实切换设备支持的刷新率与分辨率",
+                "总览新增「刷新率测试」：风扇动效 + 实时显示设备当前真实 FPS",
+                "屏幕超频新增「自定义刷新率」：支持 120–175 任意值输入（如 170Hz）",
+            ),
+            optimizations = listOf(
+                "结构回退按原厂字节精确回填并保持幂等：还原 fixups / symbols / local_fixups，重编号镜像自动重定向、phandle 冲突自动改号",
+                "刷新率测试窗口仅可通过显式关闭键退出，打开期间保持亮屏",
+            ),
+        ),
+        ReleaseNotes(
             version = "0.3.0",
             code = 3,
             date = "2026-12-25",

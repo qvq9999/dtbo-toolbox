@@ -14,10 +14,18 @@ import java.util.Base64
 object DisplayEditor {
 const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
     private const val BASE_HZ = 120
+    private const val MAX_HZ = 175
     private const val TIMINGS = "qcom,mdss-dsi-display-timings"
 
     private val WHITELIST = linkedMapOf(PANEL_AB849_A0022 to "AB849 P1 A0022")
-    private val SUPPORTED_TARGETS = setOf(0, 120, 144, 165, 175)
+    /**
+     * Vendor-validated fps→clockrate anchors. Custom 121..175Hz values interpolate between these
+     * (not a single ratio: 144 is ×1.212, 165 ×1.375, 175 is capped at 1.6GHz).
+     */
+    private val CLOCK_ANCHORS = listOf(
+        120 to 1_123_622_400L, 144 to 1_349_683_200L,
+        165 to 1_531_200_000L, 175 to 1_600_000_000L,
+    )
     private val b64Cache = HashMap<String, ByteArray>()
 
     /** Stock source timing anchors: normalize current (possibly tuned) source before cloning. */
@@ -63,7 +71,8 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
         val top = panel.child(TIMINGS)?.children
             ?.mapNotNull { it.prop("qcom,mdss-dsi-panel-framerate")?.value?.takeIf { v -> v.size == 4 }?.beU32() }
             ?.maxOrNull() ?: return 0
-        return top.toInt().takeIf { it in SUPPORTED_TARGETS && it != BASE_HZ } ?: 0
+        // Any extension timing above 120Hz (including a custom value like 170) preselects.
+        return top.toInt().takeIf { it in (BASE_HZ + 1)..MAX_HZ } ?: 0
     }
 
     fun supportedPanels(blob: FdtBlob): List<String> {
@@ -118,6 +127,43 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
         return pa.all { (k, v) -> pb[k]!!.contentEquals(v) }
     }
 
+    /** Piecewise-linear clockrate for an arbitrary fps, anchored on the vendor-validated points. */
+    private fun clockForHz(hz: Int): Long {
+        if (hz <= CLOCK_ANCHORS.first().first) return CLOCK_ANCHORS.first().second
+        if (hz >= CLOCK_ANCHORS.last().first) return CLOCK_ANCHORS.last().second
+        for (i in 1 until CLOCK_ANCHORS.size) {
+            val (f0, c0) = CLOCK_ANCHORS[i - 1]
+            val (f1, c1) = CLOCK_ANCHORS[i]
+            if (hz <= f1) {
+                val t = (hz - f0).toDouble() / (f1 - f0)
+                return Math.round(c0 + (c1 - c0) * t)
+            }
+        }
+        return CLOCK_ANCHORS.last().second
+    }
+
+    /**
+     * Build a custom timing node by cloning the 120Hz source (keeping DSI commands / PHY / porch /
+     * DSC), then overriding framerate, clockrate, ADFR mapping and h-sync-skew. cell-index is
+     * assigned by the caller from the free set.
+     */
+    private fun buildCustomTiming(dt: FdtNode, hz: Int): FdtNode? {
+        val src = dt.child("timing@sa_fhd_120") ?: return null
+        val copied = src.deepCopy()
+        val node = FdtNode("timing@sa_fhd_$hz")
+        node.props.addAll(copied.props); node.children.addAll(copied.children)
+        for ((nm, vb) in SOURCE_BASELINE["timing@sa_fhd_120"].orEmpty()) setProp(node, nm, vb)
+        setProp(node, "qcom,mdss-dsi-panel-framerate", u32Bytes(hz.toLong()))
+        setProp(node, "qcom,mdss-dsi-panel-clockrate", u32Bytes(clockForHz(hz)))
+        val adfr = ByteArray(12)
+        System.arraycopy(u32Bytes(hz.toLong()), 0, adfr, 0, 4)
+        System.arraycopy(u32Bytes(10), 0, adfr, 4, 4)
+        System.arraycopy(u32Bytes(1), 0, adfr, 8, 4)
+        setProp(node, "oplus,adfr-min-fps-mapping-table", adfr)
+        setProp(node, "qcom,mdss-dsi-h-sync-skew", u32Bytes(1))
+        return node
+    }
+
     private fun applyAb849ProductMode(blob: FdtBlob, panelName: String, targetHz: Int, changes: MutableList<Change>): Int {
         val panel = activePanel(blob, panelName) ?: return 0
         val dt = panel.child(TIMINGS) ?: return 0
@@ -139,7 +185,20 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
             if (fps != spec.fps.toLong()) return 0
             builtAll.add(spec.fps to node)
         }
-        val desired = builtAll.filter { it.first <= targetHz }.map { it.second }
+        // Custom Hz (not a fixed vendor endpoint): build an interpolated timing and prepend it.
+        val hasFixed = ReplicaProductData.displayTimings.any { it.fps == targetHz }
+        val custom: FdtNode? = if (!hasFixed && targetHz in (BASE_HZ + 1)..MAX_HZ) buildCustomTiming(dt, targetHz) else null
+        if (!hasFixed && custom == null) return 0
+        val desired = ArrayList<FdtNode>()
+        if (custom != null) desired.add(custom)
+        desired.addAll(builtAll.filter { it.first <= targetHz }.map { it.second })
+        if (custom != null) {
+            val used = HashSet<Long>()
+            for (n in desired) if (n !== custom) n.prop("cell-index")?.value?.takeIf { it.size == 4 }?.beU32()?.let { used.add(it) }
+            var idx = 2L
+            while (idx in used) idx++
+            setProp(custom, "cell-index", u32Bytes(idx))
+        }
         val variantNames = setOf(panel.name, panel.name + "_t0evt", panel.name + "_bigdc", panel.name + "_smalldc")
         val targetPanels = blob.root.walk().map { it.second }
             .filter { it.name in variantNames && it.child(TIMINGS) != null }.toList()
@@ -215,9 +274,9 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
         return baseline.size
     }
 
-    /** targetHz: 0/120 = official default untouched; 144/165/175 = third-party extension sets. */
+    /** targetHz: 0/120 = official default untouched; 121..175 = extension sets (fixed or custom). */
     fun overclock(blob: FdtBlob, panelName: String?, targetHz: Int, changes: MutableList<Change>, autoDiscover: Boolean = false): Int {
-        require(targetHz in SUPPORTED_TARGETS) { "刷新率档位仅支持 0/120/144/165/175" }
+        require(targetHz == 0 || targetHz in BASE_HZ..MAX_HZ) { "刷新率仅支持 0 或 120–175Hz" }
         if (targetHz == 0 || targetHz == BASE_HZ) return 0
         val support = scan(blob, panelName, autoDiscover)
         if (!support.whitelisted) return 0
