@@ -55,7 +55,6 @@ class FdtBlob(
     val version: Int = 17,
     val lastCompVersion: Int = 16,
     val bootCpuidPhys: Int = 0,
-    val sourceTotalsize: Int = 0,
     val original: ByteArray? = null,
 ) {
     fun serialize(): ByteArray {
@@ -201,7 +200,7 @@ class FdtBlob(
             }
             if (stack.isNotEmpty()) throw FdtException("unbalanced FDT nodes")
             val r = root ?: throw FdtException("no root node")
-            return FdtBlob(r, reserve, h.version, h.lastCompVersion, h.bootCpuidPhys, h.totalsize, bytes.copyOfRange(0, h.totalsize))
+            return FdtBlob(r, reserve, h.version, h.lastCompVersion, h.bootCpuidPhys, bytes.copyOfRange(0, h.totalsize))
         }
     }
 }

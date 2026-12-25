@@ -1,6 +1,6 @@
 package dev.dtbo.toolbox
 
-/** Short release notes shown once on first launch of a new version and in Settings > 更新日志. */
+/** Short release notes shown only from Settings > 更新日志. */
 object Changelog {
     data class ReleaseNotes(
         val version: String,
@@ -14,16 +14,17 @@ object Changelog {
         ReleaseNotes(
             version = "0.2.0",
             code = 2,
-            date = "2026-12-24",
+            date = "2026-12-25",
             features = listOf(
-                "新增快充自定义",
-                "新增屏幕超频 144 / 165 / 175Hz 档位",
-                "新增应用内更新与更新日志",
-                "新增 Gitee 镜像入口",
+                "新增快充自定义：有线 / UFCS / PPS / 电池四页 50 项独立调节与 5 项配套开关",
+                "屏幕超频升级：120Hz 默认，新增 144 / 165 / 175Hz 扩展档位",
+                "新增页面横向滑动切页与弹窗动效",
+                "新增应用内检查更新、更新日志与 Gitee 镜像入口",
             ),
             optimizations = listOf(
-                "优化滑动调节流畅度",
-                "优化关机阈值同步逻辑",
+                "快充按用途分组：支持整组同步、展开单项微调与松手提交",
+                "优化关机阈值同步：按当前镜像阈值回填基线与档位",
+                "优化结构项定位：按语义锚点匹配，兼容重编号镜像",
                 "优化关于卡片与弹窗样式",
                 "清理过时代码",
             ),
@@ -40,6 +41,4 @@ object Changelog {
             ),
         ),
     )
-
-    val latest: ReleaseNotes get() = history.first()
 }

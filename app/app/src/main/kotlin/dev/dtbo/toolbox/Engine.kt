@@ -28,7 +28,6 @@ data class DeviceInfo(
     val verifiedBootState: String = "unknown", val rootGranted: Boolean = false,
     val dtboDevice: String = "", val soc: String = "-", val dtboIdx: String = "",
     val panelName: String? = null, val bootUnlocked: Boolean = false,
-    val bootDeviceState: String = "unknown", val bootStateSource: String = "unknown",
     val batteryType: String? = null, val runtimeVbatUvMv: Int? = null,
 )
 
@@ -164,8 +163,6 @@ object Engine {
             dtboIdx = boot.dtboIdx,
             panelName = panel,
             bootUnlocked = root && boot.isUnlockedOrange,
-            bootDeviceState = boot.deviceState,
-            bootStateSource = boot.source,
             batteryType = batteryType,
             runtimeVbatUvMv = runtimeVbatUv,
         )
@@ -197,21 +194,6 @@ object Engine {
             val model = b.root.stringProp("model") ?: "-"
             "#$index  id=0x%x rev=0x%x  project=%s hw=[%s]  %s".format(e.id, e.rev, pid, hwid, model)
         }.getOrElse { "#$index  id=0x%x rev=0x%x  (FDT parse failed: %s)".format(e.id, e.rev, it.message) }
-    }
-
-    /** All project-id cells of this overlay (some versions declare two projects in one entry). */
-    fun entryProjectIds(image: LoadedImage, index: Int): List<Long> = runCatching {
-        val blob = FdtBlob.parse(image.image.entries[index].dtBytes)
-        blob.root.prop("oplus,project-id")?.value?.takeIf { it.isNotEmpty() && it.size % 4 == 0 }?.u32s() ?: emptyList()
-    }.getOrElse { emptyList() }
-
-    fun entryProjectId(image: LoadedImage, index: Int): Long? = entryProjectIds(image, index).firstOrNull()
-
-    /** true/false = comparable; null = this entry or runtime property has no usable numeric id. */
-    fun projectIdMatches(image: LoadedImage, index: Int, runtimePrjname: String): Boolean? {
-        val ids = entryProjectIds(image, index).takeIf { it.isNotEmpty() } ?: return null
-        val runtime = runtimePrjname.trim().toLongOrNull() ?: return null
-        return runtime in ids
     }
 
     fun buildPlan(
@@ -248,7 +230,7 @@ object Engine {
         } else {
             notes.add("没有改动：输出与输入相同")
         }
-        val rebuilt = DtboImage(base.image.headerSize, base.image.entrySize, base.image.pageSize, base.image.headerVersion, newEntries, ByteArray(0), 0, "")
+        val rebuilt = DtboImage(base.image.headerSize, base.image.entrySize, base.image.pageSize, base.image.headerVersion, newEntries, ByteArray(0))
         val patched = rebuilt.serialize()
         // sanity: reparse output and verify every untouched entry is byte-identical
         val check = DtboImage.parse(patched)
@@ -293,11 +275,24 @@ data class FlashResult(
 )
 
 /**
- * Flash an AVB-signed full partition image to the current active dtbo slot.
+ * Accepts any structurally valid DTBO image and turns it into a full-partition payload:
+ * an image equal to the partition size is kept as-is, a shorter one is zero-padded, and an
+ * image larger than the partition is refused. No AVB footer or signature is required.
+ */
+internal fun prepareDtboForPartition(image: ByteArray, partitionSize: Int): ByteArray {
+    DtboImage.parse(image)
+    require(image.size <= partitionSize) { "镜像大小 ${image.size} 字节超过目标分区 $partitionSize 字节，拒绝写入" }
+    return if (image.size == partitionSize) image else image.copyOf(partitionSize)
+}
+
+/**
+ * Flash a DTBO image to the current active dtbo slot. Any structurally valid DTBO is accepted;
+ * an AVB footer/signature is not required. A shorter image is zero-padded to the partition size
+ * and an image larger than the partition is refused.
  * The partition path is derived from [activeSlot]; no caller-selected slot is accepted.
- * Safety chain: root + orange/unlocked + bootconfig slot recheck -> read target -> optional
- * configured-location backup (controlled by [saveBackup]) + hash verify -> dd -> full read-back hash compare.
- * [image] is either the plan's re-signed output or a user-selected verified dtbo image.
+ * Safety chain: root + orange/unlocked + bootconfig slot recheck -> DTBO parse -> read target ->
+ * optional configured-location backup (controlled by [saveBackup]) + hash verify -> dd ->
+ * full read-back hash compare. [image] is the plan's output or any user-selected DTBO file.
  */
 fun flashSignedToPartition(
     context: Context,
@@ -324,18 +319,15 @@ fun flashSignedToPartition(
             "当前槽位已变化（启动槽 ${bootSlot.uppercase()}，目标 ${slot.uppercase()}），已拒绝写入",
         )
     }
-    val footer = DtboImage.findAvbFooter(image) ?: return FlashResult(false, "待刷镜像缺少 AVB footer，已拒绝写入")
-    if (footer.vbmetaSize <= 0) return FlashResult(false, "AVB footer 无效，已拒绝写入")
-    if (footer.vbmetaOffset < 0 || footer.vbmetaOffset > image.size.toLong() - footer.vbmetaSize) {
-        return FlashResult(false, "AVB footer 的 vbmeta 范围越界，已拒绝写入")
-    }
     val before = Engine.readPartition(partition)
     if (!before.ok || before.out.isEmpty()) {
         val why = before.err.trim().ifEmpty { "退出码 ${before.exit}，未返回错误输出" }
         return FlashResult(false, "读取目标分区 $partition 失败：$why")
     }
-    if (image.size != before.out.size) {
-        return FlashResult(false, "镜像大小 ${image.size} 与目标分区 ${before.out.size} 不一致，拒绝写入")
+    val payload = try {
+        prepareDtboForPartition(image, before.out.size)
+    } catch (e: Exception) {
+        return FlashResult(false, "待刷文件不可用：${e.message ?: e.javaClass.simpleName}")
     }
     val stamp = System.currentTimeMillis()
     val backup = if (saveBackup) {
@@ -350,7 +342,7 @@ fun flashSignedToPartition(
     val restoreHint = backup?.let { "备份：${it.backupLocation}" } ?: "未保存原版备份（设置已关闭）"
     val tmp = File(context.cacheDir, "flash_signed_${slot}_$stamp.img")
     val r = try {
-        tmp.writeBytes(image)
+        tmp.writeBytes(payload)
         // Preserve dd's status; `sync` must not mask a failed write.
         Engine.su("dd if='${tmp.absolutePath}' of='$partition' bs=4096 conv=fsync 2>&1; rc=\$?; sync; exit \$rc", 300)
     } catch (e: Exception) {
@@ -368,13 +360,14 @@ fun flashSignedToPartition(
         return FlashResult(false, "写入完成但回读失败，暂停重启：$why · $restoreHint", backup?.backupName, backup?.backupLocation)
     }
     val backHash = sha256Hex(back.out)
-    if (backHash != sha256Hex(image)) {
+    if (backHash != sha256Hex(payload)) {
         val hint = if (backup != null) "请用备份恢复（$restoreHint）" else "未保存原版备份（设置已关闭）"
         return FlashResult(false, "回读哈希不一致，$hint", backup?.backupName, backup?.backupLocation)
     }
+    val fitNote = if (payload.size == image.size) "" else " · 已补零至分区大小"
     return FlashResult(
         true,
-        "已写入 dtbo_${slot} · AVB 镜像 · 回读 SHA-256 一致 · 重启后生效 · $restoreHint",
+        "已写入 dtbo_${slot} · 回读 SHA-256 一致 · 重启后生效$fitNote · $restoreHint",
         backup?.backupName,
         backup?.backupLocation,
     )

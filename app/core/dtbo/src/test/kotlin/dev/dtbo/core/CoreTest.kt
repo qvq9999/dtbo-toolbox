@@ -5,7 +5,6 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CoreTest {
@@ -86,7 +85,7 @@ class CoreTest {
         val img = DtboImage(32, 32, 4096, 0, mutableListOf(
             DtboEntry(0, a.size, 0, 0x605f, 0, ByteArray(16).also { it[0] = 1 }, a),
             DtboEntry(1, second.size, 0, 0x6018, 3, ByteArray(16), second),
-        ), ByteArray(0), 0, "")
+        ), ByteArray(0))
         val raw = img.serialize()
         val parsed = DtboImage.parse(raw, sha256Hex(raw))
         assertEquals(2, parsed.entries.size)

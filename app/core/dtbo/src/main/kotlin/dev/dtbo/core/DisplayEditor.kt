@@ -51,6 +51,21 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
             it.prop("qcom,mdss-dsi-panel-framerate")?.value?.takeIf { v -> v.size == 4 }?.beU32() == BASE_HZ.toLong()
         } == true
 
+    /**
+     * Highest timing fps already present in the whitelisted active panel. 0 means the official
+     * 120Hz default (or an unsupported panel), 144/165/175 mean the image already carries that
+     * third-party extension set and the modify page must preselect it.
+     */
+    fun currentRefreshHz(blob: FdtBlob, panelName: String?): Int {
+        if (panelName == null || !isWhitelisted(panelName)) return 0
+        val panel = activePanel(blob, panelName) ?: return 0
+        if (!has120(panel)) return 0
+        val top = panel.child(TIMINGS)?.children
+            ?.mapNotNull { it.prop("qcom,mdss-dsi-panel-framerate")?.value?.takeIf { v -> v.size == 4 }?.beU32() }
+            ?.maxOrNull() ?: return 0
+        return top.toInt().takeIf { it in SUPPORTED_TARGETS && it != BASE_HZ } ?: 0
+    }
+
     fun supportedPanels(blob: FdtBlob): List<String> {
         val found = LinkedHashSet<String>()
         for ((_, node) in blob.root.walk()) {

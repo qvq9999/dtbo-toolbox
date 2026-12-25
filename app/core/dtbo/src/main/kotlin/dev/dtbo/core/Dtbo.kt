@@ -1,7 +1,5 @@
 package dev.dtbo.core
 
-import java.util.zip.CRC32
-
 class DtboException(message: String) : Exception(message)
 
 data class DtboEntry(
@@ -15,11 +13,9 @@ data class DtboEntry(
 )
 
 data class AvbFooter(
-    val versionMajor: Long, val versionMinor: Long, val originalImageSize: Long,
+    val originalImageSize: Long,
     val vbmetaOffset: Long, val vbmetaSize: Long,
-) {
-    val originalImageSizeInt: Int get() = if (originalImageSize in 0..Int.MAX_VALUE) originalImageSize.toInt() else -1
-}
+)
 
 class DtboImage(
     val headerSize: Int,
@@ -29,8 +25,6 @@ class DtboImage(
     val entries: MutableList<DtboEntry>,
     /** Bytes physically after total_size (e.g. AVB footer / padding); kept for inspection. */
     val trailing: ByteArray,
-    val sourceSize: Int,
-    val sourceSha256: String,
 ) {
     fun serialize(pageSize: Int = this.pageSize): ByteArray {
         val dataStart = FdtBlob.align(headerSize + entries.size * entrySize, pageSize)
@@ -83,7 +77,7 @@ class DtboImage(
                 entries.add(DtboEntry(i, dtSize.toInt(), dtOff.toInt(), bytes.beU32(o + 8), bytes.beU32(o + 12), bytes.copyOfRange(o + 16, o + 32), dt))
             }
             val tail = bytes.copyOfRange(total.toInt(), bytes.size)
-            return DtboImage(headerSize.toInt(), entrySize.toInt(), pageSize.toInt(), version, entries, tail, bytes.size, sha256)
+            return DtboImage(headerSize.toInt(), entrySize.toInt(), pageSize.toInt(), version, entries, tail)
         }
 
         /** Locate the AVB footer at the end of a raw partition image (magic "AVBf" in the last 64 bytes). */
@@ -91,16 +85,10 @@ class DtboImage(
             if (raw.size < 64) return null
             val o = raw.size - 64
             for (i in 0 until 4) if (raw[o + i] != AVB_MAGIC[i]) return null
-            return AvbFooter(
-                raw.beU32(o + 4), raw.beU32(o + 8), raw.beU64(o + 12), raw.beU64(o + 20), raw.beU64(o + 28),
-            )
-        }
+        return AvbFooter(raw.beU64(o + 12), raw.beU64(o + 20), raw.beU64(o + 28))
     }
+}
 }
 
 fun sha256Hex(bytes: ByteArray): String =
     java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-
-fun crc32Hex(bytes: ByteArray): String {
-    val c = CRC32(); c.update(bytes); return "%08x".format(c.value)
-}

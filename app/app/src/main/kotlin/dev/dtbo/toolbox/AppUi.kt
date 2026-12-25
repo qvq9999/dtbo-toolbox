@@ -15,7 +15,6 @@ import androidx.compose.animation.fadeOut
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.pager.HorizontalPager
@@ -66,6 +65,7 @@ import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import dev.dtbo.core.Change
+import dev.dtbo.core.FastChargeConfig
 import dev.dtbo.core.FastChargeEditor
 import dev.dtbo.core.PowerEditor
 import kotlinx.coroutines.flow.collect
@@ -95,7 +95,6 @@ import io.github.suqi8.coui.kmp.icon.extended.Home
 import io.github.suqi8.coui.kmp.icon.extended.Info
 import io.github.suqi8.coui.kmp.icon.extended.Layers
 import io.github.suqi8.coui.kmp.icon.extended.Lock
-import io.github.suqi8.coui.kmp.icon.extended.Notes
 import io.github.suqi8.coui.kmp.icon.extended.Ok
 import io.github.suqi8.coui.kmp.icon.extended.Refresh
 import io.github.suqi8.coui.kmp.icon.extended.ScreenCapture
@@ -316,14 +315,6 @@ private fun ActionTile(icon: ImageVector, title: String, subtitle: String, tint:
 }
 
 @Composable
-private fun MetricCard(value: String, label: String, tint: Color, modifier: Modifier = Modifier) {
-    Card(modifier = modifier, cornerRadius = 16.dp, insideMargin = PaddingValues(horizontal = 11.dp, vertical = 9.dp)) {
-        Text(value, style = COUITheme.textStyles.headlineS, color = tint)
-        Text(label, style = COUITheme.textStyles.bodyXS, color = COUITheme.colorScheme.labelSecondary)
-    }
-}
-
-@Composable
 private fun EmptyStateCard(icon: ImageVector, title: String, message: String, tint: Color, action: (@Composable () -> Unit)? = null) {
     Card(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp, insideMargin = PaddingValues(horizontal = 16.dp, vertical = 20.dp)) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -362,6 +353,86 @@ private fun DiscreteLevelSlider(
             enabled = enabled,
             modifier = Modifier.fillMaxWidth(),
         )
+    }
+}
+
+/**
+ * Group-level slider with the same four stops as the individual sliders. When members differ
+ * it shows "混合" at the factory stop until the user picks a level, which syncs the whole group.
+ */
+@Composable
+private fun GroupLevelSlider(groupId: String, common: Int?, enabled: Boolean, onCommit: (Int) -> Unit) {
+    val cs = COUITheme.colorScheme
+    val maxLevel = FastChargeEditor.MAX_LEVEL
+    var draft by remember(groupId, common) { mutableStateOf<Int?>(null) }
+    val shown = draft ?: (common ?: 0)
+    val text = draft?.let { FastChargeEditor.levelLabel(it) }
+        ?: common?.let { FastChargeEditor.levelLabel(it) }
+        ?: "混合"
+    Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Text("整组同步", style = COUITheme.textStyles.bodyM, color = cs.labelPrimary)
+        Text(text, style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.Medium), color = if (draft == null && common == null) AccentAmber else cs.primary)
+    }
+    Slider(
+        value = shown.toFloat(),
+        onValueChange = { draft = it.roundToInt().coerceIn(0, maxLevel) },
+        onValueChangeFinished = {
+            draft?.let { final -> onCommit(final) }
+            draft = null
+        },
+        valueRange = 0f..maxLevel.toFloat(),
+        steps = FastChargeEditor.LEVEL_COUNT - 2,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun FastChargeGroupSection(state: AppState, group: FastChargeEditor.FastChargeGroup, fc: FastChargeConfig) {
+    val cs = COUITheme.colorScheme
+    var expanded by remember(group.id) { mutableStateOf(false) }
+    val common = FastChargeEditor.commonLevel(group, fc.values)
+    val enabled = !state.busy && state.fastChargeSupported
+    Column(
+        Modifier.fillMaxWidth().padding(top = 2.dp).clip(RoundedCornerShape(14.dp))
+            .background(if (expanded) cs.primary.copy(alpha = 0.05f) else Color.Transparent),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().clickable(enabled = enabled) { expanded = !expanded }.padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                group.title,
+                style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.SemiBold),
+                color = cs.labelPrimary, modifier = Modifier.weight(1f), maxLines = 1,
+            )
+            Spacer(Modifier.width(8.dp))
+            Pill("${group.controlIds.size} 项 · ${common?.let { FastChargeEditor.levelLabel(it) } ?: "混合"}", if (common != null) cs.primary else AccentAmber)
+            Spacer(Modifier.width(8.dp))
+            Text(if (expanded) "−" else "+", style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.Medium), color = cs.primary)
+        }
+        if (expanded) {
+            Column(Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 8.dp)) {
+                Text(group.hint, style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary)
+                GroupLevelSlider(group.id, common, enabled, onCommit = { state.setFastChargeGroupLevel(group.id, it) })
+                Text(
+                    "单项微调",
+                    style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.Medium),
+                    color = cs.labelSecondary,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+                for (id in group.controlIds) {
+                    val c = FastChargeEditor.control(id) ?: continue
+                    DiscreteLevelSlider(
+                        id = c.id, label = c.label,
+                        value = fc.values[c.id] ?: 0, levelCount = FastChargeEditor.LEVEL_COUNT,
+                        enabled = enabled,
+                        valueText = { lv -> FastChargeEditor.controlValueText(c, lv) },
+                        onCommit = { lv -> state.setFastChargeLevel(c.id, lv) },
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -453,7 +524,6 @@ private fun OverviewPage(state: AppState, onPick: () -> Unit) {
 // ---- Tuning ---------------------------------------------------------------------------------
 
 private fun friendlyName(c: Change): String {
-    val leaf = c.path.substringAfterLast('/')
     if (c.property.startsWith("level:")) {
         val id = c.property.removePrefix("level:")
         return FastChargeEditor.controls.firstOrNull { it.id == id }?.label ?: "快充档位"
@@ -519,19 +589,25 @@ private fun ModifyPage(state: AppState) {
     ) {}
 
     Spacer(Modifier.height(8.dp))
-    val shownVbatUv = state.device.runtimeVbatUvMv ?: state.thresholds.firstOrNull { it.name == "oplus_spec,vbat_uv_thr_mv" }?.value?.toInt()
+    val shownVbatUv = state.thresholds.firstOrNull { it.name == "oplus_spec,vbat_uv_thr_mv" }?.value?.toInt() ?: state.device.runtimeVbatUvMv
     val shutdownLowEnd = PowerEditor.PRODUCT_TARGET_MV
     val shutdownBase = state.shutdownBaseMv
-    val shutdownSpan = shutdownLowEnd - shutdownBase
+    // Left = lowest (2800 mV), right = the loaded image's baseline (larger voltage).
+    val shutdownSpan = shutdownBase - shutdownLowEnd
     val levelMax = FastChargeEditor.LEVEL_COUNT - 1
     fun shutdownTargetForLevel(level: Int): Int =
         if (shutdownSpan == 0) shutdownLowEnd
-        else Math.round(shutdownBase + shutdownSpan.toDouble() * level / levelMax).toInt()
+        else Math.round(shutdownLowEnd + shutdownSpan.toDouble() * level / levelMax).toInt()
             .coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
-    fun shutdownLevelForTarget(): Int = if (!state.shutdownIsTouched || shutdownSpan == 0) 0
-        else Math.round((state.shutdownTarget - shutdownBase).toDouble() / shutdownSpan * levelMax)
+    fun shutdownLevelForTarget(): Int = when {
+        // An endpoint image already sits at the 2800 mV floor (zero-length range): keep the knob
+        // at the right end instead of collapsing it to the left.
+        shutdownSpan == 0 -> levelMax
+        !state.shutdownIsTouched -> levelMax
+        else -> Math.round((state.shutdownTarget - shutdownLowEnd).toDouble() / shutdownSpan * levelMax)
             .toInt().coerceIn(0, levelMax)
-    FeatureCard(title = "关机阈值", subtitle = "基线 ${shutdownBase} mV · 最低 ${shutdownLowEnd} mV · 运行截止 ${shownVbatUv ?: "-"} mV", icon = COUIIcons.Lock, tint = cs.primary) {
+    }
+    FeatureCard(title = "关机阈值", subtitle = "基线 ${shutdownBase} mV · 最低 ${shutdownLowEnd} mV · 镜像阈值 ${shownVbatUv ?: "-"} mV", icon = COUIIcons.Lock, tint = cs.primary) {
         DiscreteLevelSlider(
             id = "shutdown", label = "关机阈值",
             value = shutdownLevelForTarget(), levelCount = FastChargeEditor.LEVEL_COUNT,
@@ -554,8 +630,8 @@ private fun ModifyPage(state: AppState) {
         title = "快充自定义",
         subtitle = when {
             !state.fastChargeSupported -> "未识别到原版 c17 快充布局"
-            !fc.isTouched -> "每项 4 档 · 松手后生效"
-            else -> "已调整 $fcCount 项 · 松手后生效"
+            !fc.isTouched -> "点按分组：整组同步 / 单项微调"
+            else -> "已调整 $fcCount 项 · 点按分组调整"
         },
         icon = COUIIcons.Lock, tint = cs.primary,
         trailing = { Pill(if (fc.isTouched) "$fcCount 项" else "原厂", if (fc.isTouched) cs.primary else cs.labelSecondary) },
@@ -568,16 +644,19 @@ private fun ModifyPage(state: AppState) {
                 )
             }
         }
-        for (c in FastChargeEditor.controls.filter { it.tab == fastTab }) {
-            DiscreteLevelSlider(
-                id = c.id, label = c.label,
-                value = fc.values[c.id] ?: 0, levelCount = FastChargeEditor.LEVEL_COUNT,
-                enabled = !state.busy && state.fastChargeSupported,
-                valueText = { lv -> FastChargeEditor.controlValueText(c, lv) },
-                onCommit = { lv -> state.setFastChargeLevel(c.id, lv) },
+        for (group in FastChargeEditor.groups.filter { it.tab == fastTab }) {
+            key(group.id) { FastChargeGroupSection(state, group, fc) }
+        }
+        val tabToggles = FastChargeEditor.toggles.filter { it.tab == fastTab }
+        if (tabToggles.isNotEmpty()) {
+            Text(
+                "配套结构开关",
+                style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.Medium),
+                color = cs.labelSecondary,
+                modifier = Modifier.padding(top = 12.dp),
             )
         }
-        for (t in FastChargeEditor.toggles.filter { it.tab == fastTab }) {
+        for (t in tabToggles) {
             Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(t.label, style = COUITheme.textStyles.bodyM, color = cs.labelPrimary, modifier = Modifier.weight(1f))
                 Switch(
@@ -780,7 +859,7 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
         activeSlot == null -> "无法识别当前槽位"
         else -> null
     }
-    val ready = !state.planning && state.plan != null && state.changes.isNotEmpty()
+    val ready = !state.planning && state.plan != null
     val ext = state.externalFlash
     val pendingReboot = state.flashSucceeded
     val confirming = if (ext != null) state.externalConfirm else state.flashConfirm
@@ -806,6 +885,7 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
         ext != null -> if (state.externalConfirm) "确认写入当前槽 ${activeSlot?.uppercase() ?: "?"}" else "刷入所选镜像"
         !ready -> "暂无修改项"
         state.flashConfirm -> "确认写入当前槽 ${activeSlot?.uppercase() ?: "?"}"
+        state.changes.isEmpty() -> "刷入当前镜像"
         else -> "重签并保存镜像"
     }
     val primaryDanger = !pendingReboot && confirming
@@ -813,7 +893,8 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
     val targetText = activeSlot?.let { "当前槽 ${it.uppercase()} · dtbo_$it" } ?: "当前槽位未识别"
     val sourceText = when {
         ext != null -> "外部镜像 · ${ext.name}"
-        ready -> "当前修改结果 · ${state.changes.size} 项改动"
+        ready && state.changes.isNotEmpty() -> "当前修改结果 · ${state.changes.size} 项改动"
+        ready -> "当前镜像原样 · ${state.image?.raw?.size ?: 0} 字节"
         else -> "当前修改结果 · 暂无改动"
     }
     val backupText = when {
@@ -831,7 +912,7 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
         FlashInfoRow("来源", sourceText)
         if (ext != null) {
             FlashInfoRow("大小", "${ext.bytes.size} 字节")
-            FlashInfoRow("校验", "AVB 通过 · ${ext.info.algorithm}")
+            FlashInfoRow("校验", "DTBO 结构通过 · ${ext.entries} 条目")
             FlashInfoRow("摘要", shortHash(ext.sha256), monospace = true)
         }
         FlashInfoRow("备份", backupText)
@@ -995,7 +1076,7 @@ private fun SettingsPage(state: AppState, onPickFolder: () -> Unit) {
             is UpdateUiState.Error -> "检查失败，点击重试"
         }
         Spacer(Modifier.height(10.dp))
-        ActionButton("更新日志", modifier = Modifier.fillMaxWidth(), style = "soft", onClick = { state.openChangelog(history = true) })
+        ActionButton("更新日志", modifier = Modifier.fillMaxWidth(), style = "soft", onClick = { state.openChangelog() })
         Spacer(Modifier.height(6.dp))
         ActionButton(
             updateButtonLabel, modifier = Modifier.fillMaxWidth(),
@@ -1043,7 +1124,7 @@ private fun UpdateDialog(state: AppState) {
     val available = state.updateState as? UpdateUiState.Available
     val error = (state.updateState as? UpdateUiState.Error)?.takeIf { state.updateMessage != null }
     val upToDate = (state.updateState as? UpdateUiState.UpToDate)?.takeIf { it.manual }
-    val visible = state.changelogDialog == null && (available != null || error != null || upToDate != null)
+    val visible = !state.changelogVisible && (available != null || error != null || upToDate != null)
     val current = if (visible) UpdateDialogPayload(available?.release, error?.message, upToDate != null) else null
     var cached by remember { mutableStateOf<UpdateDialogPayload?>(null) }
     LaunchedEffect(visible, current?.release?.tag, current?.error, current?.upToDate) {
@@ -1154,11 +1235,7 @@ private fun UpdateDialog(state: AppState) {
 
 @Composable
 private fun ChangelogDialog(state: AppState) {
-    val mode = state.changelogDialog
-    val visible = mode != null
-    var cachedMode by remember { mutableStateOf<ChangelogMode?>(null) }
-    LaunchedEffect(mode) { if (mode != null) cachedMode = mode }
-    val shownMode = mode ?: cachedMode
+    val visible = state.changelogVisible
     val cs = COUITheme.colorScheme
     BackHandler(enabled = visible) { }
     AnimatedVisibility(
@@ -1167,7 +1244,6 @@ private fun ChangelogDialog(state: AppState) {
         exit = fadeOut(tween(140)),
         modifier = Modifier.fillMaxSize(),
     ) {
-        val currentMode = shownMode ?: return@AnimatedVisibility
         val scale by animateFloatAsState(
             targetValue = if (visible) 1f else 0.94f,
             animationSpec = tween(220, easing = FastOutSlowInEasing),
@@ -1186,17 +1262,11 @@ private fun ChangelogDialog(state: AppState) {
                     IconBubble(COUIIcons.Info, AccentViolet)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(
-                            if (currentMode == ChangelogMode.History) "更新日志" else "欢迎使用 ${Changelog.latest.version}",
-                            style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary,
-                        )
-                        if (currentMode == ChangelogMode.NewVersion) {
-                            Text("${Changelog.latest.version} (${Changelog.latest.code})", style = COUITheme.textStyles.bodyS, color = cs.labelSecondary)
-                        }
+                        Text("更新日志", style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary)
                     }
                 }
                 Spacer(Modifier.height(12.dp))
-                val entries = if (currentMode == ChangelogMode.History) Changelog.history else listOf(Changelog.latest)
+                val entries = Changelog.history
                 Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
                     entries.forEachIndexed { index, rel ->
                         if (index > 0) Spacer(Modifier.height(14.dp))

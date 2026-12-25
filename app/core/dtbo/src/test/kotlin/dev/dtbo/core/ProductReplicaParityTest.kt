@@ -1,7 +1,6 @@
 package dev.dtbo.core
 
 import java.io.File
-import java.util.Base64
 import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertContentEquals

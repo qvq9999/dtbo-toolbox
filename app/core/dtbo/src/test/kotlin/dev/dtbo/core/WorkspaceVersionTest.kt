@@ -6,8 +6,6 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
-import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 /**
@@ -165,7 +163,7 @@ class WorkspaceVersionTest {
             // Round-trip and rebuild: only entry #2 differs; every other overlay stays byte-identical.
             val rebuiltEntries = img.entries.map { it.copy(custom = it.custom.copyOf(), dtBytes = it.dtBytes.copyOf()) }.toMutableList()
             rebuiltEntries[idx].dtBytes = blob.serialize()
-            val rebuilt = DtboImage(img.headerSize, img.entrySize, img.pageSize, img.headerVersion, rebuiltEntries, ByteArray(0), 0, "").serialize()
+            val rebuilt = DtboImage(img.headerSize, img.entrySize, img.pageSize, img.headerVersion, rebuiltEntries, ByteArray(0)).serialize()
             val check = DtboImage.parse(rebuilt)
             assertEquals(img.entries.size, check.entries.size)
             assertFalse(check.entries[idx].dtBytes.contentEquals(img.entries[idx].dtBytes))

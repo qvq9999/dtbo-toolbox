@@ -1,6 +1,7 @@
 package dev.dtbo.toolbox
 
 import dev.dtbo.core.FdtBlob
+import dev.dtbo.core.PowerEditor
 import dev.dtbo.core.beU32
 import java.io.File
 import org.junit.Assert.assertArrayEquals
@@ -12,6 +13,7 @@ import org.junit.Test
 /** Real-image integration checks for the trimmed tuning feature set. */
 class ShutdownPlanTest {
     private val realFile = File("../../analysis/device/real-dtbo-a.img")
+    private val productFile = File("../../dtbo_c17第三方成品_.img")
     private val panel = "AB849 P1 A0022"
     private val battery = "silicon_p_x24"
 
@@ -64,5 +66,15 @@ class ShutdownPlanTest {
             }
         }
         assertTrue(plan.changes.all { it.module == "关机阈值" || it.module == "运行时配置" })
+    }
+
+    @Test
+    fun shutdownBaselineIsReadFromTheLoadedImage() {
+        val stock = base() ?: return
+        assertEquals(3000, PowerEditor.currentShutdownMv(FdtBlob.parse(stock.image.entries[2].dtBytes)))
+        if (productFile.isFile) {
+            val product = Engine.loadFromBytes("finished.img", productFile.readBytes())
+            assertEquals(2800, PowerEditor.currentShutdownMv(FdtBlob.parse(product.image.entries[2].dtBytes)))
+        }
     }
 }

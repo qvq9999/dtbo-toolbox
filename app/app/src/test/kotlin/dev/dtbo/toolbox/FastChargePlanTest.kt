@@ -16,6 +16,7 @@ import org.junit.Test
 class FastChargePlanTest {
     private val realFile = File("../../analysis/device/real-dtbo-a.img")
     private val oldFile = File("../../dtbo700.img")
+    private val productFile = File("../../dtbo_c17第三方成品_.img")
     private val panel = "AB849 P1 A0022"
     private val battery = "silicon_p_x24"
 
@@ -77,6 +78,42 @@ class FastChargePlanTest {
             val old = Engine.loadFromBytes("old.img", oldFile.readBytes())
             val legacy = Engine.buildPlan(old, 2, false, null, 175, null, null)
             assertTrue("AA613 panels are no longer adapted for display overclock", legacy.changes.isEmpty())
+        }
+    }
+
+    @Test
+    fun importedFinishedImageStateIsDetectedAndNeedsNoChanges() {
+        if (!productFile.isFile) return
+        val img = Engine.loadFromBytes("finished.img", productFile.readBytes())
+        val blob = Engine.inspectEntry(img, 2)
+        val fc = FastChargeEditor.detectConfig(blob)
+        assertEquals(FastChargeEditor.controls.size, fc.values.size)
+        assertTrue(fc.values.values.all { it == FastChargeEditor.MAX_LEVEL })
+        assertEquals(FastChargeEditor.toggles.size, fc.toggles.size)
+        assertEquals(175, DisplayEditor.currentRefreshHz(blob, DisplayEditor.PANEL_AB849_A0022))
+        val plan = Engine.buildPlan(img, 2, false, null, 175, panel, battery, fc)
+        assertEquals(0, plan.changes.size)
+    }
+
+    @Test
+    fun loweringALevelOnFinishedImageProducesARealEdit() {
+        if (!productFile.isFile) return
+        val img = Engine.loadFromBytes("finished.img", productFile.readBytes())
+        val baseline = FastChargeEditor.detectConfig(Engine.inspectEntry(img, 2))
+        val edited = baseline.copy(values = baseline.values + ("w_pd_icl" to 2))
+        val plan = Engine.buildPlan(img, 2, false, null, 175, panel, battery, edited)
+        assertEquals(listOf("level:w_pd_icl"), plan.changes.map { it.property })
+        assertEquals("高档", plan.changes[0].oldValue)
+        assertTrue(plan.changes[0].newValue.startsWith("中档"))
+        val out = Engine.loadFromBytes("edited-finished.img", plan.patchedDtbo)
+        val blob = FdtBlob.parse(out.image.entries[2].dtBytes)
+        val pd = FastChargeEditor.controls.first { it.id == "w_pd_icl" }
+        assertEquals(2, FastChargeEditor.currentLevel(blob, pd))
+        for (c in FastChargeEditor.controls) if (c.id != "w_pd_icl") {
+            assertEquals(c.id, FastChargeEditor.MAX_LEVEL, FastChargeEditor.currentLevel(blob, c))
+        }
+        for (i in img.image.entries.indices) if (i != 2) {
+            assertArrayEquals("entry #$i must stay byte-identical", img.image.entries[i].dtBytes, out.image.entries[i].dtBytes)
         }
     }
 }

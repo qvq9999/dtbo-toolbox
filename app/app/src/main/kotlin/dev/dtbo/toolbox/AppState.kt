@@ -41,7 +41,7 @@ import java.io.InputStream
 import java.util.UUID
 
 data class ExternalFlash(
-    val name: String, val bytes: ByteArray, val sha256: String, val info: AvbSigner.AvbInfo,
+    val name: String, val bytes: ByteArray, val sha256: String, val entries: Int,
 )
 
 private data class EntryDerived(
@@ -49,6 +49,9 @@ private data class EntryDerived(
     val hmbirdScan: HmbirdScan?,
     val refreshSupport: DisplayEditor.RefreshSupport,
     val fastChargeSupported: Boolean,
+    val fastChargeConfig: FastChargeConfig,
+    val refreshHz: Int,
+    val shutdownBaselineMv: Int?,
 )
 
 data class LogEntry(val text: String, val isError: Boolean = false)
@@ -60,8 +63,6 @@ sealed class UpdateUiState {
     data class Available(val release: UpdateChecker.ReleaseInfo) : UpdateUiState()
     data class Error(val message: String) : UpdateUiState()
 }
-
-enum class ChangelogMode { NewVersion, History }
 
 class AppState(val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -76,7 +77,7 @@ class AppState(val context: Context) {
     private var confirmedExternalSlot: String? = null
     private var confirmedExternalBackup: Boolean? = null
     private var signedSavedResult: ExportStorage.ExportResult? = null
-    private var shutdownBaseline = 3000
+    private var shutdownBaseline by mutableStateOf(3000)
     private var pendingSavedState: Bundle? = null
     private var sessionToken: String? = null
     var initialized: Boolean = false
@@ -105,6 +106,8 @@ class AppState(val context: Context) {
     var refreshTargetHz by mutableStateOf(0)
     var fastChargeConfig by mutableStateOf(FastChargeConfig())
         private set
+    /** Levels already present in the loaded image; user selections are applied relative to this. */
+    private var fastChargeBaseline by mutableStateOf(FastChargeConfig())
     var fastChargeSupported by mutableStateOf(false)
         private set
     var refreshSupport by mutableStateOf(DisplayEditor.RefreshSupport(null, false, false, false))
@@ -122,7 +125,7 @@ class AppState(val context: Context) {
         private set
     var pendingInstallUri by mutableStateOf<Uri?>(null)
         private set
-    var changelogDialog by mutableStateOf<ChangelogMode?>(null)
+    var changelogVisible by mutableStateOf(false)
         private set
     private val updatePrefs = context.getSharedPreferences("dtbo_settings", Context.MODE_PRIVATE)
     val logs = mutableStateListOf<LogEntry>()
@@ -251,10 +254,6 @@ class AppState(val context: Context) {
             return
         }
         initialized = true
-        if (updatePrefs.getInt(KEY_UPDATE_LAST_SEEN_CODE, 0) < BuildConfig.VERSION_CODE) {
-            updatePrefs.edit().putInt(KEY_UPDATE_LAST_SEEN_CODE, BuildConfig.VERSION_CODE).apply()
-            changelogDialog = ChangelogMode.NewVersion
-        }
         checkUpdate(force = false)
         refreshSettingsInfo()
         io {
@@ -450,6 +449,7 @@ class AppState(val context: Context) {
         refreshSupport = DisplayEditor.RefreshSupport(null, false, false, false)
         fastChargeSupported = false
         fastChargeConfig = FastChargeConfig()
+        fastChargeBaseline = FastChargeConfig()
         avbInfo = null
         invalidateSignedArtifacts()
         image = loaded
@@ -475,25 +475,30 @@ class AppState(val context: Context) {
         // failure cannot leave half of the previous image's capabilities next to the new image.
         val derived = withContext(Dispatchers.IO) {
             val blob = Engine.inspectEntry(img, idx)
+            val support = Engine.refreshSupport(blob, panelName)
+            val fastSupported = FastChargeEditor.isLayoutSupported(blob)
             EntryDerived(
             thresholds = Engine.thresholds(blob),
             hmbirdScan = Engine.hmbirdScan(blob),
-            refreshSupport = Engine.refreshSupport(blob, panelName),
-            fastChargeSupported = FastChargeEditor.isLayoutSupported(blob),
+            refreshSupport = support,
+            fastChargeSupported = fastSupported,
+            fastChargeConfig = if (fastSupported) FastChargeEditor.detectConfig(blob) else FastChargeConfig(),
+            refreshHz = if (support.found && support.whitelisted) DisplayEditor.currentRefreshHz(blob, support.targets.firstOrNull() ?: panelName) else 0,
+            shutdownBaselineMv = PowerEditor.currentShutdownMv(blob),
         )
         }
         thresholds = derived.thresholds
         hmbirdScan = derived.hmbirdScan
         refreshSupport = derived.refreshSupport
         hmbirdOn = false
-        refreshTargetHz = 0
-        fastChargeConfig = FastChargeConfig()
+        refreshTargetHz = derived.refreshHz
+        fastChargeBaseline = derived.fastChargeConfig
+        fastChargeConfig = derived.fastChargeConfig
         fastChargeSupported = derived.fastChargeSupported
-        // Prefer the threshold the running charger actually exposes. An overlay entry may only
-        // contain another battery profile, while the base DTB's matching profile stays active.
-        val originalShutdown = device.runtimeVbatUvMv
-            ?: thresholds.firstOrNull { it.name == "oplus_spec,vbat_uv_thr_mv" }?.value?.toInt()
-            ?: 3000
+        // The slider baseline is the loaded image's own shutdown threshold: an imported endpoint
+        // image carries 2800, while the current stock image (and old runtime sysfs) reads 3000.
+        // The runtime reading is only a fallback for layouts that expose no threshold node.
+        val originalShutdown = derived.shutdownBaselineMv ?: device.runtimeVbatUvMv ?: 3000
         shutdownBaseline = originalShutdown.coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
         shutdownTarget = shutdownBaseline
         shutdownTouched = false
@@ -546,7 +551,9 @@ class AppState(val context: Context) {
         val refresh = refreshTargetHz
         val panel = device.panelName
         val battery = device.batteryType
-        val fastCharge = fastChargeConfig
+        // Only a config that differs from the image's detected baseline is a real edit. Importing
+        // an already-finished image therefore schedules no fast-charge work at all.
+        val fastCharge = fastChargeConfig.takeIf { it != fastChargeBaseline }
         planning = true
         planJob = scope.launch {
             try {
@@ -588,9 +595,14 @@ class AppState(val context: Context) {
     }
     fun setFastChargeLevel(id: String, level: Int) {
         if (busy || !FastChargeEditor.isValidControlLevel(id, level)) return
-        val next = fastChargeConfig.values.toMutableMap()
-        if (level == 0) next.remove(id) else next[id] = level
-        fastChargeConfig = fastChargeConfig.copy(values = next)
+        fastChargeConfig = FastChargeEditor.withControlLevel(fastChargeConfig, fastChargeBaseline, id, level)
+        schedulePlan()
+    }
+    /** Synchronises every control in one purpose group to the same absolute level. */
+    fun setFastChargeGroupLevel(groupId: String, level: Int) {
+        if (busy || level !in 0..FastChargeEditor.MAX_LEVEL) return
+        if (FastChargeEditor.groups.none { it.id == groupId }) return
+        fastChargeConfig = FastChargeEditor.withGroupLevel(fastChargeConfig, fastChargeBaseline, groupId, level)
         schedulePlan()
     }
     fun setFastChargeToggle(id: String, on: Boolean) {
@@ -602,7 +614,7 @@ class AppState(val context: Context) {
     }
     fun resetFastCharge() {
         if (busy) return
-        fastChargeConfig = FastChargeConfig()
+        fastChargeConfig = fastChargeBaseline
         schedulePlan()
     }
 
@@ -645,12 +657,12 @@ class AppState(val context: Context) {
         updateMessage = null
     }
 
-    fun openChangelog(history: Boolean) {
-        changelogDialog = if (history) ChangelogMode.History else ChangelogMode.NewVersion
+    fun openChangelog() {
+        changelogVisible = true
     }
 
     fun dismissChangelog() {
-        changelogDialog = null
+        changelogVisible = false
     }
 
     fun downloadUpdate(release: UpdateChecker.ReleaseInfo) {
@@ -675,12 +687,6 @@ class AppState(val context: Context) {
                 updateProgress = null
             }
         }
-    }
-
-    fun clearPendingInstall() {
-        pendingInstallUri = null
-        updateProgress = null
-        updateMessage = null
     }
 
     // ---- Settings ---------------------------------------------------------------------------
@@ -893,8 +899,9 @@ class AppState(val context: Context) {
     fun flash() {
         if (busy || planning) return
         if (flashSucceeded) { setFlashMessage("镜像已刷入成功，请先重启设备", isError = false); return }
+        val img = image ?: return
         val p = plan ?: return
-        if (p.changes.isEmpty()) { setFlashMessage("没有改动", isError = false); return }
+        val rawOnly = p.changes.isEmpty()
         val gate = flashGateError()
         if (gate != null) {
             setFlashMessage("刷入门禁：$gate", isError = true)
@@ -906,6 +913,25 @@ class AppState(val context: Context) {
             if (requireLegacyStoragePermission { flash() }) return
             val version = planVersion
             val backupPolicy = backupBeforeFlash
+            if (rawOnly) {
+                // No tuning changes: the loaded DTBO is itself the payload. Flash it as-is; no
+                // re-signing and no AVB requirement apply.
+                val bytes = img.raw
+                flashConfirm = true
+                confirmedFlashVersion = version
+                confirmedFlashSlot = slot
+                confirmedFlashBackup = backupPolicy
+                confirmedExternalSha = null
+                confirmedExternalSlot = null
+                confirmedExternalBackup = null
+                externalConfirm = false
+                lastFlashBackupPath = null
+                val backupNote = if (backupPolicy) "刷入前保存原版镜像" else "刷入前不保存原版镜像"
+                setFlashMessage("待刷入当前镜像原样 ${img.sourceName} · ${bytes.size} 字节 · SHA ${sha256Hex(bytes).take(16)}…；目标当前槽 ${slot.uppercase()}；$backupNote。再次点击确认写入。")
+                log("待刷入当前槽 ${slot.uppercase()}（dtbo_$slot） · 原样镜像 SHA ${sha256Hex(bytes).take(16)}")
+                status = "等待确认写入当前槽 ${slot.uppercase()}"
+                return
+            }
             io {
                 status = "正在生成重签镜像并保存到 ${exportLocation.displayLabel}…"
                 try {
@@ -930,8 +956,9 @@ class AppState(val context: Context) {
                 }
             }
         } else {
+            val prepared = if (rawOnly) img.raw else signedImage
             if (confirmedFlashVersion != planVersion || confirmedFlashSlot != slot ||
-                confirmedFlashBackup != backupBeforeFlash || signedImage == null
+                confirmedFlashBackup != backupBeforeFlash || prepared == null
             ) {
                 resetWriteConfirmations()
                 setFlashMessage("确认已失效，请重新确认当前槽位与当前改动", isError = true)
@@ -942,13 +969,13 @@ class AppState(val context: Context) {
             confirmedFlashVersion = -1L
             confirmedFlashSlot = null
             confirmedFlashBackup = null
-            val signed = signedImage ?: return
+            val bytesToFlash = prepared ?: return
             val backupPolicy = backupBeforeFlash
             io {
                 status = "正在写入当前槽 ${slot.uppercase()}（dtbo_$slot）…"
                 lastFlashBackupPath = null
                 val res = withContext(Dispatchers.IO) {
-                    flashSignedToPartition(context, signed, slot, backupPolicy)
+                    flashSignedToPartition(context, bytesToFlash, slot, backupPolicy)
                 }
                 if (res.ok) {
                     flashSucceeded = true
@@ -973,29 +1000,19 @@ class AppState(val context: Context) {
         return fromProvider?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "selected.img"
     }
 
-    /** Select any signed full-partition dtbo.img, validate its structure + embedded AVB signature. */
+    /** Select any structurally valid DTBO image; AVB signature and partition size are not required. */
     fun pickFlashUri(uri: Uri) = io {
         resetWriteConfirmations()
-        status = "正在读取并校验所选 dtbo 镜像…"
+        status = "正在读取所选 dtbo 镜像…"
         try {
             val name = withContext(Dispatchers.IO) { queryDisplayName(uri) }
             val bytes = withContext(Dispatchers.IO) { readUriBytes(uri) }
             val loaded = withContext(Dispatchers.IO) { Engine.loadFromBytes(name, bytes) }
-            val footer = loaded.avb ?: throw IllegalStateException("所选镜像没有 AVB footer，不是可刷入的完整签名镜像")
-            if (footer.vbmetaSize <= 0) throw IllegalStateException("AVB footer 无效")
-            if (footer.vbmetaOffset < 0 || footer.vbmetaOffset > bytes.size.toLong() - footer.vbmetaSize) {
-                throw IllegalStateException("AVB footer 的 vbmeta 范围越界")
-            }
-            val info = withContext(Dispatchers.IO) { AvbSigner.inspect(context, bytes) }
-            if (info.partitionName != "dtbo") throw IllegalStateException("AVB 分区名为 ${info.partitionName}，不是 dtbo")
-            if (bytes.size.toLong() != info.partitionSize) {
-                throw IllegalStateException("镜像大小 ${bytes.size} 与 AVB 分区大小 ${info.partitionSize} 不一致，必须是完整分区镜像")
-            }
-            withContext(Dispatchers.IO) { AvbSigner.verify(context, info, bytes) }
             val sha = sha256Hex(bytes)
-            externalFlash = ExternalFlash(name, bytes, sha, info)
-            status = "所选镜像校验通过 · $name"
-            log("外部刷入镜像校验通过 · $name · ${bytes.size} 字节 · SHA ${sha.take(16)}… · ${info.algorithm}")
+            val entries = loaded.image.entries.size
+            externalFlash = ExternalFlash(name, bytes, sha, entries)
+            status = "所选镜像已载入 · $name"
+            log("外部刷入镜像已载入 · $name · ${bytes.size} 字节 · $entries 条目 · SHA ${sha.take(16)}…")
         } catch (e: Exception) {
             externalFlash = null
             setFlashMessage("所选镜像不可用：${e.message ?: e.javaClass.simpleName}", isError = true)
@@ -1125,7 +1142,6 @@ class AppState(val context: Context) {
         const val KEY_BUNDLE_FAST_TOGGLES = "dtbo_session_fast_toggles"
         const val KEY_UPDATE_LAST_CHECK = "update_last_check_ms"
         const val KEY_UPDATE_IGNORED_TAG = "update_ignored_tag"
-        const val KEY_UPDATE_LAST_SEEN_CODE = "update_last_seen_code"
         const val KEY_BUNDLE_TAB = "dtbo_session_tab"
         const val KEY_BUNDLE_SCROLL = "dtbo_session_scroll_"
         const val PAGE_COUNT = 5

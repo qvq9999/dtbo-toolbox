@@ -12,6 +12,10 @@ data class ReplicaControl(
     val targetAnchor: Long,
     val unit: Int,
     val showAnchor: Boolean,
+    /** Where the anchor value lives in the overlay, so the current image state can be read back. */
+    val anchorPath: String,
+    val anchorName: String,
+    val anchorCell: Int,
 )
 
 data class ReplicaToggle(val id: String, val tab: String, val label: String)
@@ -21,6 +25,8 @@ data class ReplicaPropEdit(
     val label: String,
     val path: String,
     val name: String,
+    /** Original c17 baseline value: level 0 and the lower end of every interpolation. */
+    val baseB64: String,
     val targetB64: String,
     val stride: Int,
     val owner: String,
@@ -48,8 +54,10 @@ data class DisplayTimingEndpoint(
 
 /**
  * User-adjustable fast-charge configuration: all 50 generated controls remain individually
- * adjustable with 4 discrete levels each (0 = untouched, 3 = maximum endpoint), plus 5
- * independent structural switches. Keys absent from [values] or set to 0 are untouched.
+ * adjustable with 4 absolute levels each (0 = original c17 baseline, 3 = product endpoint),
+ * plus 5 independent structural switches. A key absent from [values] keeps the loaded image's
+ * detected state; an explicit 0 reverts that control to the original baseline (used when a
+ * finished image is edited back down from its endpoint).
  */
 data class FastChargeConfig(
     val values: Map<String, Int> = emptyMap(),
@@ -78,9 +86,72 @@ object FastChargeEditor {
     const val LEVEL_COUNT = 4
     const val MAX_LEVEL = LEVEL_COUNT - 1
 
+    /** Purpose-based section inside one fast-charge tab. A group level syncs every member control. */
+    data class FastChargeGroup(
+        val id: String,
+        val tab: String,
+        val title: String,
+        val hint: String,
+        val controlIds: List<String>,
+    )
+
     val controls: List<ReplicaControl> get() = ReplicaProductData.controls
     val toggles: List<ReplicaToggle> get() = ReplicaProductData.toggles
     val tabs: List<Pair<String, String>> = listOf("wired" to "有线", "ufcs" to "UFCS", "pps" to "PPS", "battery" to "电池")
+
+    /**
+     * 50 controls organised by purpose into 15 groups (no control is dropped or duplicated).
+     * The groups only drive the UI / bulk level selection; every member keeps its own slider and
+     * its own generated property set, so the all-max endpoint stays byte-for-byte the same.
+     */
+    val groups: List<FastChargeGroup> = listOf(
+        FastChargeGroup("wired_current", "wired", "充电电流与功率", "峰值电流 / 输入限流 / 输入功率", listOf(
+            "w_fcc", "w_led_fcc", "w_pd_icl", "w_nonstd", "w_input_power",
+        )),
+        FastChargeGroup("wired_cool", "wired", "温升降档", "PD/QC 与 VOOC 的降档电流、电压", listOf(
+            "w_cool_pd_curr", "w_cool_pd_vol", "w_cool_vooc_curr",
+        )),
+        FastChargeGroup("wired_voltage", "wired", "满充与截止电压", "满充电压 / FFC / 快压下降", listOf(
+            "w_fv", "w_ffc_volt", "w_pre_ffc", "w_fast_drop",
+        )),
+        FastChargeGroup("wired_protect", "wired", "温度与端口保护", "FFC 温度上限 / VBUS 过压、欠压", listOf(
+            "w_ffc_temp", "w_vbus_ov", "w_vbus_uv",
+        )),
+        FastChargeGroup("wired_misc", "wired", "协议策略与电量显示", "VOOC 策略参数 / 预留与隐藏电量", listOf(
+            "w_vooc_strategy", "w_arrays_misc",
+        )),
+        FastChargeGroup("ufcs_current", "ufcs", "充电电流与高电流策略", "电流上限 / 输入电流 / 高电流策略数组", listOf(
+            "auto_ufcs_1_14600", "auto_ufcs_1_15000", "u_high_curr_arr",
+        )),
+        FastChargeGroup("ufcs_voltage", "ufcs", "满充电压", "低温 / 常温满充与三方电压", listOf(
+            "auto_ufcs_2_4600", "auto_ufcs_2_4610",
+        )),
+        FastChargeGroup("ufcs_limits", "ufcs", "温控与电量边界", "高电量 SOC / 电池高温 / SOC、温度区间", listOf(
+            "auto_ufcs_4_99", "u_batt_temp_arr", "u_soc_bound", "u_temp_bound",
+        )),
+        FastChargeGroup("ufcs_strategy", "ufcs", "策略曲线与协议能力", "策略曲线组 / 核心能力 / 协议列表", listOf(
+            "ufcs_curves", "u_core_arr", "ufcs_residual_arrays",
+        )),
+        FastChargeGroup("pps_current", "pps", "充电电流与高电流策略", "电流上限 / 高电流策略数组", listOf(
+            "auto_pps_1_6500", "p_high_curr_arr",
+        )),
+        FastChargeGroup("pps_voltage", "pps", "满充电压", "低温 / 常温满充与硬件满充电压", listOf(
+            "auto_pps_2_4600", "auto_pps_2_4610",
+        )),
+        FastChargeGroup("pps_limits", "pps", "温控与电量边界", "电池高温 / 温度、SOC 区间", listOf(
+            "p_batt_temp_arr", "p_temp_bound", "p_soc_bound",
+        )),
+        FastChargeGroup("pps_strategy", "pps", "策略曲线与超时", "策略曲线组 / PPS 超时参数", listOf(
+            "pps_curves", "auto_pps_6_17208",
+        )),
+        FastChargeGroup("battery_deep", "battery", "深放电保护", "电流上限 / 限流比例 / 电压策略", listOf(
+            "auto_battery_1_13700", "auto_battery_1_14420", "auto_battery_1_15000", "bt_ratio", "bt_ddrc",
+        )),
+        FastChargeGroup("battery_temp", "battery", "VOOC 温区阈值", "微冷 / 偏凉 / 常温 / 高温", listOf(
+            "auto_battery_5_0", "auto_battery_5_100", "auto_battery_5_150", "auto_battery_5_420",
+            "auto_battery_5_480", "auto_battery_5_510", "auto_battery_5_530",
+        )),
+    )
 
     private val controlById = controls.associateBy { it.id }
     private val toggleById = toggles.associateBy { it.id }
@@ -91,6 +162,10 @@ object FastChargeEditor {
     init {
         require(propEdits.all { it.owner in controlById }) { "存在未归组快充属性" }
         require(structOps.all { it.owner in toggleById }) { "存在未归组配套结构项" }
+        val grouped = groups.flatMap { it.controlIds }
+        require(groups.map { it.id }.toSet().size == groups.size) { "快充分组 id 重复" }
+        require(grouped.size == controls.size && grouped.toSet() == controlById.keys) { "快充分组必须恰好覆盖全部控件" }
+        require(groups.all { it.controlIds.size >= 2 }) { "快充分组至少包含两项" }
     }
 
     fun isValidControlLevel(id: String, level: Int): Boolean =
@@ -98,7 +173,35 @@ object FastChargeEditor {
 
     fun isValidToggle(id: String): Boolean = toggleById.containsKey(id)
 
+    fun control(id: String): ReplicaControl? = controlById[id]
+
     fun toggleLabel(id: String): String? = toggleById[id]?.label
+
+    /** Shared level of a group (null when its members are at mixed levels). */
+    fun commonLevel(group: FastChargeGroup, values: Map<String, Int>): Int? =
+        group.controlIds.map { values[it] ?: 0 }.distinct().singleOrNull()
+
+    /**
+     * Select one control's absolute level relative to the loaded image's baseline: explicit 0 is
+     * kept only when the baseline is non-zero, otherwise the key is removed as "same as baseline".
+     */
+    fun withControlLevel(config: FastChargeConfig, baseline: FastChargeConfig, id: String, level: Int): FastChargeConfig {
+        require(isValidControlLevel(id, level)) { "未知快充参数或档位越界：$id=$level" }
+        val next = config.values.toMutableMap()
+        if (level == 0 && (baseline.values[id] ?: 0) == 0) next.remove(id) else next[id] = level
+        return config.copy(values = next)
+    }
+
+    /** One group level sets every control in that purpose group to the same absolute level. */
+    fun withGroupLevel(config: FastChargeConfig, baseline: FastChargeConfig, groupId: String, level: Int): FastChargeConfig {
+        val group = groups.firstOrNull { it.id == groupId } ?: throw IllegalArgumentException("未知快充分组：$groupId")
+        require(level in 0..MAX_LEVEL) { "档位越界：$level" }
+        val next = config.values.toMutableMap()
+        for (id in group.controlIds) {
+            if (level == 0 && (baseline.values[id] ?: 0) == 0) next.remove(id) else next[id] = level
+        }
+        return config.copy(values = next)
+    }
 
     fun levelLabel(level: Int): String = when (level) {
         0 -> "原厂"
@@ -107,11 +210,15 @@ object FastChargeEditor {
         else -> "高档"
     }
 
+    private fun anchorValueAt(spec: ReplicaControl, level: Int): Long {
+        val r = (level.coerceIn(0, MAX_LEVEL)).toDouble() / MAX_LEVEL
+        return Math.round(spec.baseAnchor + (spec.targetAnchor - spec.baseAnchor) * r)
+    }
+
     /** Display text for one generated control at a discrete level (0..MAX_LEVEL). */
     fun controlValueText(spec: ReplicaControl, level: Int): String {
         val label = levelLabel(level)
-        val r = (level.coerceIn(0, MAX_LEVEL)).toDouble() / MAX_LEVEL
-        val anchor = Math.round(spec.baseAnchor + (spec.targetAnchor - spec.baseAnchor) * r)
+        val anchor = anchorValueAt(spec, level)
         return if (spec.showAnchor) "$label · ${formatUnit(anchor, spec.unit)}" else label
     }
 
@@ -138,8 +245,10 @@ object FastChargeEditor {
 
     private fun b64(s: String): ByteArray = targetCache.getOrPut(s) { Base64.getDecoder().decode(s) }
 
-    fun isLayoutSupported(blob: FdtBlob): Boolean =
-        propEdits.any { findNodeForEdit(blob.root, it.frag to it.label, it.path, it.name) != null }
+    fun isLayoutSupported(blob: FdtBlob): Boolean = isLayoutSupported(FragIndex(blob.root))
+
+    private fun isLayoutSupported(index: FragIndex): Boolean =
+        propEdits.any { findNodeForEdit(index, it.frag to it.label, it.path, it.name) != null }
 
     fun friendlyProperty(name: String): String =
         PROP_LABELS[name] ?: name.replace("oplus_spec,", "").replace("oplus,", "").replace("deep_spec, ", "")
@@ -174,35 +283,180 @@ object FastChargeEditor {
         return cur
     }
 
-    private fun fragTargetLabels(root: FdtNode, frag: FdtNode): Set<String> {
-        val fx = root.child("__fixups__") ?: return emptySet()
-        val prefix = "/${frag.name}:target:"
-        val out = HashSet<String>()
-        for (p in fx.props) {
-            val text = p.value.decodeToString().trimEnd('\u0000')
-            for (entry in text.split('\u0000')) if (entry.startsWith(prefix)) out.add(p.name)
+    /**
+     * One-pass index of `__fixups__` target labels for a single operation. Building it costs one
+     * scan of the fixup properties; every later lookup is a set membership test instead of
+     * decoding all fixup strings again for every candidate fragment.
+     */
+    private class FragIndex(val root: FdtNode) {
+        private val labelsByFrag: Map<String, Set<String>>
+
+        init {
+            val fx = root.child("__fixups__")
+            if (fx == null) {
+                labelsByFrag = emptyMap()
+            } else {
+                val map = HashMap<String, MutableSet<String>>()
+                for (p in fx.props) {
+                    val text = p.value.decodeToString().trimEnd('\u0000')
+                    for (entry in text.split('\u0000')) {
+                        if (!entry.startsWith("/")) continue
+                        val colon = entry.indexOf(':', 1)
+                        if (colon <= 1 || !entry.startsWith("target:", colon + 1)) continue
+                        val fragName = entry.substring(1, colon)
+                        map.getOrPut(fragName) { HashSet() }.add(p.name)
+                    }
+                }
+                labelsByFrag = map
+            }
         }
+
+        fun labelsOf(frag: FdtNode): Set<String> = labelsByFrag[frag.name] ?: emptySet()
+    }
+
+    /** Fragments whose __fixups__ target label equals any of [labels]. */
+    private fun labelledFragments(index: FragIndex, labels: Set<String>): List<FdtNode> {
+        if (labels.isEmpty()) return emptyList()
+        return index.root.children.filter { it.child("__overlay__") != null && labels.any { l -> l in index.labelsOf(it) } }
+    }
+
+    private fun matchInFrag(f: FdtNode, rel: String, requireProp: String?, requireChild: String? = null): FdtNode? {
+        val ov = f.child("__overlay__") ?: return null
+        val n = resolveRel(ov, rel) ?: return null
+        if (requireProp != null && n.prop(requireProp) == null) return null
+        if (requireChild != null && findChildSegment(n, requireChild) == null) return null
+        return n
+    }
+
+    /**
+     * Resolve an overlay node through its fragment's __fixups__ target label (semantic anchor).
+     * Vendor rebuilds delete fragments and shift every later fragment@N number, so the numeric
+     * name from the stock image is not an identity. Label candidates must be unambiguous; a
+     * same-named fragment whose target label names another node is rejected (it is a
+     * renumbered stranger, e.g. fragment@43 = reserved_memory once modem_pas is removed).
+     * Name lookup is a fallback only for images that resolve no target label for the node.
+     */
+    private fun findFragWithNode(index: FragIndex, fragName: String, label: String, rel: String, requireProp: String? = null, requireChild: String? = null): Pair<FdtNode, FdtNode>? {
+        val root = index.root
+        val labels = label.split(',').filter { it.isNotEmpty() }.toSet()
+        if (labels.isNotEmpty()) {
+            val hits = labelledFragments(index, labels).mapNotNull { f -> matchInFrag(f, rel, requireProp, requireChild)?.let { f to it } }
+            if (hits.size == 1) return hits[0]
+            if (hits.size > 1) return null
+        }
+        val named = root.child(fragName)?.takeIf { it.child("__overlay__") != null } ?: return null
+        if (labels.isNotEmpty() && index.labelsOf(named).any { it !in labels }) return null
+        val n = matchInFrag(named, rel, requireProp, requireChild) ?: return null
+        return named to n
+    }
+
+    /**
+     * Level currently present in [blob] for [spec]. Exact byte equality with the four absolute
+     * levels is tried first so array and flat-anchor controls read back exactly what apply()
+     * wrote; the anchor tier is only a fallback for foreign images between generated levels.
+     * On the stock image every control reads 0; a fully applied product endpoint reads 3.
+     */
+    fun currentLevel(blob: FdtBlob, spec: ReplicaControl): Int = currentLevel(FragIndex(blob.root), spec)
+
+    private fun currentLevel(index: FragIndex, spec: ReplicaControl): Int {
+        val edits = propEdits.filter { it.owner == spec.id }
+        if (edits.isEmpty()) return 0
+        val observed = ArrayList<Pair<FdtProperty, ReplicaPropEdit>>(edits.size)
+        for (e in edits) {
+            val p = findFragWithNode(index, e.frag, e.label, e.path, e.name)?.second?.prop(e.name) ?: return 0
+            observed.add(p to e)
+        }
+        for (l in 0..MAX_LEVEL) {
+            val r = l.toDouble() / MAX_LEVEL
+            var same = true
+            for ((p, e) in observed) {
+                if (!p.value.contentEquals(interpolateBytes(b64(e.baseB64), b64(e.targetB64), r, e.stride))) {
+                    same = false
+                    break
+                }
+            }
+            if (same) return l
+        }
+        // Foreign image whose values do not equal a generated tier: fall back to the anchor.
+        val seed = edits[0]
+        val hit = findFragWithNode(index, seed.frag, seed.label, spec.anchorPath, spec.anchorName) ?: return 0
+        val prop = hit.second.prop(spec.anchorName) ?: return 0
+        val off = spec.anchorCell * 4
+        if (off < 0 || off + 4 > prop.value.size) return 0
+        val v = prop.value.beU32(off)
+        return (0..MAX_LEVEL).minByOrNull { Math.abs(anchorValueAt(spec, it) - v) } ?: 0
+    }
+
+    /** Non-zero levels already present in [blob]; untouched controls stay absent. */
+    fun currentValues(blob: FdtBlob): Map<String, Int> = currentValues(FragIndex(blob.root))
+
+    private fun currentValues(index: FragIndex): Map<String, Int> {
+        val out = LinkedHashMap<String, Int>()
+        for (c in controls) { val lv = currentLevel(index, c); if (lv > 0) out[c.id] = lv }
         return out
     }
 
-    private fun findFragWithNode(root: FdtNode, fragName: String, label: String, rel: String, requireProp: String? = null): Pair<FdtNode, FdtNode>? {
-        val labels = label.split(',').filter { it.isNotEmpty() }.toSet()
-        val all = root.children.filter { it.child("__overlay__") != null }
-        val ordered = ArrayList<FdtNode>()
-        root.child(fragName)?.takeIf { it.child("__overlay__") != null }?.let { ordered.add(it) }
-        for (f in all) if (f !in ordered && labels.any { it in fragTargetLabels(root, f) }) ordered.add(f)
-        for (f in all) if (f !in ordered) ordered.add(f)
-        for (f in ordered) {
-            val ov = f.child("__overlay__") ?: continue
-            val n = resolveRel(ov, rel) ?: continue
-            if (requireProp != null && n.prop(requireProp) == null) continue
-            if (f.name == fragName || labels.isEmpty() || labels.any { it in fragTargetLabels(root, f) }) return f to n
+    private fun opApplied(index: FragIndex, o: ReplicaStructOp): Boolean {
+        val labels = o.label.split(',').filter { it.isNotEmpty() }.toSet()
+        val frags = labelledFragments(index, labels)
+        when (o.type) {
+            ReplicaOpType.REMOVE_FRAGMENT -> return frags.isEmpty()
+            ReplicaOpType.REMOVE_NODE -> {
+                val cut = o.path.lastIndexOf('/')
+                val parentRel = if (cut < 0) "" else o.path.substring(0, cut)
+                val seg = if (cut < 0) o.path else o.path.substring(cut + 1)
+                for (f in frags) {
+                    val ov = f.child("__overlay__") ?: continue
+                    val parent = resolveRel(ov, parentRel) ?: continue
+                    if (findChildSegment(parent, seg) != null) return false
+                }
+                return true
+            }
+            ReplicaOpType.ADD_NODE -> {
+                for (f in frags) {
+                    val ov = f.child("__overlay__") ?: continue
+                    val parent = resolveRel(ov, o.path) ?: continue
+                    if (parent.child(o.name) != null) return true
+                }
+                return false
+            }
+            ReplicaOpType.ADD_PROP -> {
+                for (f in frags) {
+                    val ov = f.child("__overlay__") ?: continue
+                    val n = resolveRel(ov, o.path) ?: continue
+                    val p = n.prop(o.name) ?: continue
+                    return p.value.contentEquals(b64(o.valueB64))
+                }
+                return false
+            }
+            ReplicaOpType.REMOVE_PROP -> {
+                for (f in frags) {
+                    val ov = f.child("__overlay__") ?: continue
+                    val n = resolveRel(ov, o.path) ?: continue
+                    if (n.prop(o.name) != null) return false
+                }
+                return true
+            }
         }
-        return null
+        return false
     }
 
-    private fun findNodeForEdit(root: FdtNode, fp: Pair<String, String>, rel: String, propName: String): Pair<FdtNode, FdtNode>? =
-        findFragWithNode(root, fp.first, fp.second, rel, propName)
+    private fun toggleApplied(index: FragIndex, toggleId: String): Boolean {
+        val ops = structOps.filter { it.owner == toggleId }
+        return ops.isNotEmpty() && ops.all { opApplied(index, it) }
+    }
+
+    /** Snapshot of what the loaded image already contains → the modify page starts at its own state. */
+    fun detectConfig(blob: FdtBlob): FastChargeConfig {
+        val index = FragIndex(blob.root)
+        if (!isLayoutSupported(index)) return FastChargeConfig()
+        val values = currentValues(index)
+        val toggles = toggles.mapNotNull { t -> if (toggleApplied(index, t.id)) t.id to true else null }.toMap()
+        return FastChargeConfig(values, toggles)
+    }
+
+    private fun findNodeForEdit(index: FragIndex, fp: Pair<String, String>, rel: String, propName: String): Pair<FdtNode, FdtNode>? =
+        findFragWithNode(index, fp.first, fp.second, rel, propName)
 
     fun formatUnit(value: Long, unit: Int): String = when (unit) {
         1 -> "$value mA"
@@ -266,6 +520,7 @@ object FastChargeEditor {
 
     /** Apply config to [blob]; validation of all active controls happens before first mutation. */
     fun apply(blob: FdtBlob, config: FastChargeConfig, changes: MutableList<Change>): Int {
+        val index = FragIndex(blob.root)
         val ratios = HashMap<String, Double>()
         for ((id, level) in config.values) {
             if (!isValidControlLevel(id, level)) throw IllegalArgumentException("未知快充参数或档位越界：$id=$level")
@@ -276,18 +531,23 @@ object FastChargeEditor {
         var changedCount = 0
         val moduleName = "快充"
         val detailCounts = HashMap<String, Int>()
+        val previousLevels = HashMap<String, Int>()
         // Group prop edits by owner so each active slider computed once.
         val byOwner = LinkedHashMap<String, MutableList<ReplicaPropEdit>>()
         for (e in propEdits) if (config.values.containsKey(e.owner)) byOwner.getOrPut(e.owner) { ArrayList() }.add(e)
         for ((owner, list) in byOwner) {
             val r = ratios[owner] ?: continue
-            if (r <= 0.0) continue
+            previousLevels[owner] = currentLevel(index, controlById.getValue(owner))
             for (e in list) {
-                val (_, node) = findFragWithNode(blob.root, e.frag, e.label, e.path, e.name)
+                val (_, node) = findFragWithNode(index, e.frag, e.label, e.path, e.name)
                     ?: throw IllegalArgumentException("镜像中找不到目标字段：${e.path} ${e.name}")
                 val p = node.prop(e.name)!!
+                val base = b64(e.baseB64)
                 val target = b64(e.targetB64)
-                val next = interpolateBytes(p.value, target, r, e.stride)
+                // Levels are absolute: 0 = original c17 value, 3 = product endpoint. Reading the
+                // baseline from generated data (not the current blob) lets an imported endpoint
+                // image be turned down to any lower level again.
+                val next = interpolateBytes(base, target, r, e.stride)
                 checkArrayShape(e.name, next)
                 if (!p.value.contentEquals(next)) {
                     p.value = next
@@ -306,51 +566,55 @@ object FastChargeEditor {
             )
             val sorted = ops.sortedWith(compareBy<ReplicaStructOp> { typeOrder[it.type] ?: 9 }.thenBy { if (it.type == ReplicaOpType.ADD_NODE) it.path.count { c -> c == '/' } else -it.path.length })
             for (o in sorted) {
+                var mutated = false
                 when (o.type) {
                     ReplicaOpType.REMOVE_FRAGMENT -> {
-                        val frag = findFragWithNode(blob.root, o.frag, o.label, "", null)?.first
-                            ?: blob.root.children.firstOrNull { it.name == o.frag && it.child("__overlay__") != null }
-                        if (frag != null) blob.root.children.remove(frag)
+                        val frag = findFragWithNode(index, o.frag, o.label, "", null)?.first
+                        if (frag != null) { blob.root.children.remove(frag); mutated = true }
                     }
                     ReplicaOpType.REMOVE_NODE -> {
                         val cut = o.path.lastIndexOf('/')
                         val parentRel = if (cut < 0) "" else o.path.substring(0, cut)
                         val seg = if (cut < 0) o.path else o.path.substring(cut + 1)
-                        val fow = findFragWithNode(blob.root, o.frag, o.label, parentRel, null)
-                        if (fow != null) removeChildSegment(fow.second, seg)
+                        val fow = findFragWithNode(index, o.frag, o.label, parentRel, null, seg)
+                        if (fow != null) mutated = removeChildSegment(fow.second, seg)
                     }
                     ReplicaOpType.ADD_NODE -> {
-                        val fow = findFragWithNode(blob.root, o.frag, o.label, o.path, null)
+                        val fow = findFragWithNode(index, o.frag, o.label, o.path, null)
                             ?: throw IllegalArgumentException("新增节点父路径不存在：${o.path}")
-                        if (fow.second.child(o.name) == null) fow.second.children.add(FdtNode(o.name))
+                        if (fow.second.child(o.name) == null) { fow.second.children.add(FdtNode(o.name)); mutated = true }
                     }
                     ReplicaOpType.ADD_PROP -> {
-                        val (_, n) = findFragWithNode(blob.root, o.frag, o.label, o.path, null)
+                        val (_, n) = findFragWithNode(index, o.frag, o.label, o.path, null)
                             ?: throw IllegalArgumentException("新增属性节点不存在：${o.path}")
                         val value = b64(o.valueB64)
                         val existing = n.prop(o.name)
-                        if (existing != null) existing.value = value.copyOf() else n.props.add(FdtProperty(o.name, value.copyOf()))
+                        // An existing property is never overwritten: re-applying the endpoint is a no-op.
+                        if (existing == null) { n.props.add(FdtProperty(o.name, value.copyOf())); mutated = true }
                     }
                     ReplicaOpType.REMOVE_PROP -> {
-                        val fow = findFragWithNode(blob.root, o.frag, o.label, o.path, null)
-                        fow?.second?.props?.removeAll { it.name == o.name }
+                        val fow = findFragWithNode(index, o.frag, o.label, o.path, null)
+                        if (fow != null) mutated = fow.second.props.removeAll { it.name == o.name }
                     }
                 }
-                detailCounts[o.owner] = (detailCounts[o.owner] ?: 0) + 1
+                if (mutated) detailCounts[o.owner] = (detailCounts[o.owner] ?: 0) + 1
             }
             cleanMetadata(blob.root)
             validateMetadata(blob.root)
         }
         for ((id, level) in config.values) {
-            if (level <= 0) continue
             val count = detailCounts[id] ?: 0
-            if (count > 0) changes.add(Change(moduleName, "/fastcharge/$id", "level:$id", "原厂", "${levelLabel(level)}（$count 项）"))
+            if (count > 0) {
+                val from = levelLabel(previousLevels[id] ?: 0)
+                changes.add(Change(moduleName, "/fastcharge/$id", "level:$id", from, "${levelLabel(level)}（$count 项）"))
+            }
         }
         for (tid in activeToggles) {
             val t = toggleById.getValue(tid)
-            changes.add(Change(moduleName, "/struct/$tid", "struct:$tid", "(原厂)", "${t.label}（${detailCounts[tid] ?: 0} 项）"))
+            val count = detailCounts[tid] ?: 0
+            if (count > 0) changes.add(Change(moduleName, "/struct/$tid", "struct:$tid", "(原厂)", "${t.label}（$count 项）"))
         }
-        return changedCount + activeToggles.size
+        return changedCount + activeToggles.count { (detailCounts[it] ?: 0) > 0 }
     }
 
     private fun findNodeByPath(root: FdtNode, pathStr: String): FdtNode? {

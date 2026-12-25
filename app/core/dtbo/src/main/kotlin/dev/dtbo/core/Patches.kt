@@ -107,6 +107,10 @@ object PowerEditor {
                 .map { NamedU32(path, it.name, it.value.beU32()) }
         }.toList()
 
+    /** The loaded image's own shutdown UV threshold (default charger node) — the slider baseline. */
+    fun currentShutdownMv(blob: FdtBlob): Int? =
+        thresholds(blob).firstOrNull { it.name == "oplus_spec,vbat_uv_thr_mv" }?.value?.toInt()
+
     /**
      * Set the shutdown floor to [targetMv] (2800..3060 mV) in either direction: uv and
      * chg_shutdown_max become target, charging uv becomes target - 100 mV, and the deep-discharge
@@ -152,7 +156,7 @@ object PowerEditor {
 // Display panels / refresh rate report (read only)
 // ---------------------------------------------------------------------------------------------
 
-data class PanelTiming(val timing: String, val fps: Long, val clockRate: String, val cellIndex: Long?)
+data class PanelTiming(val timing: String, val fps: Long, val cellIndex: Long?)
 data class PanelInfo(val name: String, val path: String, val timings: List<PanelTiming>, val dynClk: Boolean)
 
 object DisplayInspector {
@@ -163,13 +167,7 @@ object DisplayInspector {
             val timings = ArrayList<PanelTiming>()
             for (t in container.children) {
                 val f = t.prop("qcom,mdss-dsi-panel-framerate") ?: continue
-                val clock = t.prop("qcom,mdss-dsi-panel-clockrate")
-                val clockStr = when {
-                    clock == null -> "-"
-                    clock.value.size == 4 -> "0x${clock.value.beU32().toString(16)}"
-                    else -> clock.value.decodeToString().trimEnd('\u0000')
-                }
-                timings.add(PanelTiming(t.name, f.value.beU32(), clockStr, t.prop("cell-index")?.value?.takeIf { it.size == 4 }?.beU32()))
+                timings.add(PanelTiming(t.name, f.value.beU32(), t.prop("cell-index")?.value?.takeIf { it.size == 4 }?.beU32()))
             }
             out.add(PanelInfo(node.name, path, timings, node.prop("qcom,dsi-dyn-clk-enable") != null))
         }
