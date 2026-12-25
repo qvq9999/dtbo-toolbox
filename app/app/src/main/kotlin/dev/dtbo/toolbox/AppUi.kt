@@ -1173,9 +1173,14 @@ private fun UpdateDialog(state: AppState) {
                 Spacer(Modifier.height(14.dp))
                 when {
                     release != null -> {
-                        val notes = release.notes.trim().take(400)
+                        val notes = release.notes.trim()
                         if (notes.isNotBlank()) {
-                            Text(notes, style = COUITheme.textStyles.bodyS, color = cs.labelPrimary, maxLines = 6)
+                            Text(
+                                notes,
+                                style = COUITheme.textStyles.bodyS,
+                                color = cs.labelPrimary,
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                            )
                             Spacer(Modifier.height(10.dp))
                         }
                         val progress = state.updateProgress
