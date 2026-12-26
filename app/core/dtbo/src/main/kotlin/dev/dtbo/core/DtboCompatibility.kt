@@ -65,9 +65,10 @@ object DtboCompatibility {
      * only when that entry carries a verified display profile; otherwise choose the first entry
      * with a verified profile and state that this is an offline edit of the imported file.
      */
+    @JvmOverloads
     fun pick(
         image: DtboImage, runtimePrjname: String?, runtimeDtboIdx: String?, runtimePanel: String?,
-        isRuntimePartition: Boolean = false,
+        isRuntimePartition: Boolean = false, preferredHwIds: List<Long>? = null,
     ): EntryPick {
         val profiles = image.entries.indices.map { profile(image, it) }
         val valid = parseIndices(runtimeDtboIdx).firstOrNull { it in image.entries.indices }
@@ -85,11 +86,16 @@ object DtboCompatibility {
         val projectMatches = if (runtimeProject == null) emptyList()
         else profiles.filterNotNull().filter { runtimeProject in it.projectIds }
         if (projectMatches.isNotEmpty()) {
+            val hwMatched: EntryProfile? = if (valid == null || projectMatches.none { it.index == valid }) {
+                preferredHwIds?.takeIf { it.isNotEmpty() }?.let { ids -> projectMatches.firstOrNull { p -> p.hwIds.any { it in ids } } }
+            } else null
             val chosen = projectMatches.firstOrNull { it.index == valid }
+                ?: hwMatched
                 ?: projectMatches.firstOrNull { it.panels.contains(runtimePanel) }
                 ?: projectMatches.first()
             val reason = if (chosen.index == valid) "project-id ${hex(runtimeProject!!)} 命中 · ro.boot.dtbo_idx=${chosen.index}"
-            else "project-id ${hex(runtimeProject!!)} 命中 · 候选中取条目 #${chosen.index}"
+            else if (hwMatched != null) "project-id ${hex(runtimeProject!!)} 命中 · 按本机硬件变体取条目 #${chosen.index}（dtbo_idx=$runtimeDtboIdx 不在该项目候选，请核对真机 dtbo_idx）"
+            else "project-id ${hex(runtimeProject!!)} 命中 · 候选中取条目 #${chosen.index}（请核对真机 dtbo_idx）"
             return EntryPick(
                 chosen.index, reason, projectMatched = true,
                 panelMatched = runtimePanel != null && runtimePanel in chosen.panels,

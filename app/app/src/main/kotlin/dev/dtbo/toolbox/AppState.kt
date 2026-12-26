@@ -19,12 +19,19 @@ import androidx.compose.runtime.setValue
 import dev.dtbo.core.Change
 import dev.dtbo.core.DisplayEditor
 import dev.dtbo.core.DtboCompatibility
+import dev.dtbo.core.EntryEquivalence
 import dev.dtbo.core.FastChargeConfig
 import dev.dtbo.core.FastChargeEditor
+import dev.dtbo.core.FastChargeDataset
 import dev.dtbo.core.HmbirdScan
+import dev.dtbo.core.ImageAssessment
+import dev.dtbo.core.Lineage
 import dev.dtbo.core.NamedU32
 import dev.dtbo.core.PowerEditor
+import dev.dtbo.core.TuningProfile
+import dev.dtbo.core.TuningProfiles
 import dev.dtbo.core.sha256Hex
+import dev.dtbo.core.u32s
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +49,33 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
 import java.util.UUID
+
+/**
+ * Shutdown slider mapping: floor is the verified product endpoint (2800 mV); ceiling is at least
+ * the official factory baseline (3000 mV) so an image already at 2800 still has a usable range
+ * instead of a collapsed slider. Values stay inside [SHUTDOWN_MIN_MV, SHUTDOWN_MAX_MV].
+ */
+internal fun effectiveSiblingSync(eligible: Boolean, userChoice: Boolean?): Boolean = userChoice ?: eligible
+
+internal fun shutdownUiCeilingMv(baseMv: Int): Int =
+    maxOf(baseMv, 3000).coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
+
+internal fun shutdownTargetForSliderLevel(level: Int, baseMv: Int): Int {
+    val low = PowerEditor.PRODUCT_TARGET_MV
+    val ceiling = shutdownUiCeilingMv(baseMv)
+    val maxLevel = FastChargeEditor.LEVEL_COUNT - 1
+    return Math.round(low + (ceiling - low).toDouble() * level.coerceIn(0, maxLevel) / maxLevel).toInt()
+        .coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
+}
+
+internal fun shutdownSliderLevel(targetMv: Int, baseMv: Int, touched: Boolean): Int {
+    val low = PowerEditor.PRODUCT_TARGET_MV
+    val ceiling = shutdownUiCeilingMv(baseMv)
+    val span = ceiling - low
+    val effective = if (!touched) baseMv else targetMv
+    val maxLevel = FastChargeEditor.LEVEL_COUNT - 1
+    return Math.round((effective - low).toDouble() / span * maxLevel).toInt().coerceIn(0, maxLevel)
+}
 
 data class ExternalFlash(
     val name: String, val bytes: ByteArray, val sha256: String, val entries: Int,
@@ -71,6 +105,8 @@ private data class EntryDerived(
     val fastChargeConfig: FastChargeConfig,
     val refreshHz: Int,
     val shutdownBaselineMv: Int?,
+    val siblingCandidates: List<Int>,
+    val siblingSyncEligible: Boolean,
 )
 
 data class LogEntry(val text: String, val isError: Boolean = false)
@@ -126,9 +162,37 @@ class AppState(val context: Context) {
     var fastChargeConfig by mutableStateOf(FastChargeConfig())
         private set
     /** Levels already present in the loaded image; user selections are applied relative to this. */
-    private var fastChargeBaseline by mutableStateOf(FastChargeConfig())
+    var fastChargeBaseline by mutableStateOf(FastChargeConfig())
+        private set
     var fastChargeSupported by mutableStateOf(false)
         private set
+
+    /** Manual override of detected base lineage (null = automatic). */
+    var lineageOverride by mutableStateOf<Lineage?>(null)
+        private set
+    /** Only when sibling entries are semantically equivalent (ignoring hw-id / phandle numbering). */
+    var siblingSyncEligible by mutableStateOf(true)
+        private set
+    /** null = follow automatic default (ON when equivalent, OFF when variants differ); explicit Boolean = user choice. */
+    private var siblingSyncUserChoice: Boolean? = null
+    val syncSiblingEntries: Boolean get() = effectiveSiblingSync(siblingSyncEligible, siblingSyncUserChoice)
+    var siblingEntryCandidates by mutableStateOf<List<Int>>(emptyList())
+        private set
+
+    val imageAssessment: ImageAssessment? get() = image?.assessment
+    val activeProfile: TuningProfile? get() = TuningProfiles.forLineage(lineageOverride ?: image?.assessment?.lineage)
+    val activeLineage: Lineage get() = lineageOverride ?: image?.assessment?.lineage ?: Lineage.UNKNOWN
+    val fastChargeDataset: FastChargeDataset get() = activeProfile?.dataset ?: FastChargeEditor.c17Dataset
+
+    /** Number of items the USER changed relative to the loaded image snapshot (not baseline non-zero count). */
+    val fastChargeUserDeltaCount: Int
+        get() {
+            val ds = activeProfile?.dataset ?: return 0
+            var n = 0
+            for (c in ds.controls) if ((fastChargeConfig.values[c.id] ?: 0) != (fastChargeBaseline.values[c.id] ?: 0)) n++
+            for (t in ds.toggles) if ((fastChargeConfig.toggles[t.id] == true) != (fastChargeBaseline.toggles[t.id] == true)) n++
+            return n
+        }
     var refreshSupport by mutableStateOf(DisplayEditor.RefreshSupport(null, false, false, false))
     // Runtime display-mode selector + refresh-rate test (overview quick actions).
     var displayModes by mutableStateOf<List<DisplayModeOption>>(emptyList())
@@ -380,7 +444,7 @@ class AppState(val context: Context) {
     /** Reads the selected image's own project/hardware/panel data; imported images are not assumed to be the runtime partition. */
     private suspend fun autoPickEntry(loaded: LoadedImage): Pair<Int, String> {
         val pick = withContext(Dispatchers.IO) {
-            DtboCompatibility.pick(loaded.image, device.prjname, device.dtboIdx, device.panelName, loaded.fromPartition)
+            DtboCompatibility.pick(loaded.image, device.prjname, device.dtboIdx, device.panelName, loaded.fromPartition, device.pcbHwIds)
         }
         return pick.index to pick.reason
     }
@@ -402,9 +466,8 @@ class AppState(val context: Context) {
         runCatching { context.deleteSharedPreferences("dtbo_session") }
     }
 
-    private suspend fun cacheSessionImage(loaded: LoadedImage) {
+    private suspend fun cacheSessionImage(loaded: LoadedImage, token: String) {
         try {
-            val token = UUID.randomUUID().toString()
             withContext(Dispatchers.IO) {
                 val d = File(context.cacheDir, "session").apply { mkdirs() }
                 d.listFiles()?.forEach { if (it.name != "$token.img") it.deleteRecursively() }
@@ -447,6 +510,8 @@ class AppState(val context: Context) {
         outState.putString(KEY_BUNDLE_FAST_VALUES, fastChargeConfig.values.entries.joinToString(",") { "${it.key}:${it.value}" })
         outState.putString(KEY_BUNDLE_FAST_TOGGLES, fastChargeConfig.toggles.filterValues { it }.keys.joinToString(","))
         outState.putString(KEY_BUNDLE_FAST_RESTORE, fastChargeConfig.restoreToggles.joinToString(","))
+        outState.putString(KEY_BUNDLE_LINEAGE_OVERRIDE, lineageOverride?.name)
+        outState.putString(KEY_BUNDLE_SYNC_SIBLINGS_CHOICE, siblingSyncUserChoice?.toString())
     }
 
     private suspend fun restoreSavedSession(saved: Bundle): Boolean {
@@ -485,6 +550,19 @@ class AppState(val context: Context) {
         fastChargeSupported = false
         fastChargeConfig = FastChargeConfig()
         fastChargeBaseline = FastChargeConfig()
+        lineageOverride = if (restored != null) {
+            restored.getString(KEY_BUNDLE_LINEAGE_OVERRIDE, null)?.let { runCatching { Lineage.valueOf(it) }.getOrNull() }
+        } else null
+        siblingSyncUserChoice = restored?.let { saved ->
+            if (saved.containsKey(KEY_BUNDLE_SYNC_SIBLINGS_CHOICE)) {
+                when (saved.getString(KEY_BUNDLE_SYNC_SIBLINGS_CHOICE)) {
+                    "true" -> true
+                    "false" -> false
+                    else -> null
+                }
+            } else null
+        }
+        siblingEntryCandidates = emptyList()
         avbInfo = null
         invalidateSignedArtifacts()
         image = loaded
@@ -497,9 +575,13 @@ class AppState(val context: Context) {
             autoTargetReason = pickedReason
         }
         externalFlash = null
-        if (restored == null) cacheSessionImage(loaded)
         entrySummaries = withContext(Dispatchers.IO) { loaded.image.entries.indices.map { Engine.entrySummary(loaded, it) } }
         refreshEntry(restored)
+        if (restored == null) {
+            val token = UUID.randomUUID().toString()
+            sessionToken = token
+            scope.launch(Dispatchers.IO) { cacheSessionImage(loaded, token) }
+        }
     }
 
     private suspend fun refreshEntry(restored: Bundle? = null) {
@@ -508,18 +590,28 @@ class AppState(val context: Context) {
         val panelName = device.panelName
         // Derive everything off the main thread first, then publish one coherent snapshot. A
         // failure cannot leave half of the previous image's capabilities next to the new image.
+        val profileForEntry = TuningProfiles.forLineage(lineageOverride ?: img.assessment?.lineage)
         val derived = withContext(Dispatchers.IO) {
             val blob = Engine.inspectEntry(img, idx)
             val support = Engine.refreshSupport(blob, panelName)
-            val fastSupported = FastChargeEditor.isLayoutSupported(blob)
+            val ds = profileForEntry?.dataset
+            val fastSupported = ds != null && FastChargeEditor.isLayoutSupported(blob, ds)
+            val selectedBlob = img.blob(idx)
+            val myProjects = selectedBlob.root.prop("oplus,project-id")?.value?.takeIf { it.size % 4 == 0 }?.u32s()?.toSet() ?: emptySet()
+            val siblings = if (myProjects.isEmpty()) emptyList() else img.image.entries.indices.filter { other ->
+                other != idx && (img.blob(other).root.prop("oplus,project-id")?.value?.takeIf { it.size % 4 == 0 }?.u32s()?.any { it in myProjects } == true)
+            }
+            val eligible = siblings.isNotEmpty() && siblings.all { EntryEquivalence.equivalent(selectedBlob, img.blob(it)) }
             EntryDerived(
             thresholds = Engine.thresholds(blob),
             hmbirdScan = Engine.hmbirdScan(blob),
             refreshSupport = support,
             fastChargeSupported = fastSupported,
-            fastChargeConfig = if (fastSupported) FastChargeEditor.detectConfig(blob) else FastChargeConfig(),
+            fastChargeConfig = if (fastSupported) FastChargeEditor.detectConfig(blob, ds) else FastChargeConfig(),
             refreshHz = if (support.found && support.whitelisted) DisplayEditor.currentRefreshHz(blob, support.targets.firstOrNull() ?: panelName) else 0,
             shutdownBaselineMv = PowerEditor.currentShutdownMv(blob),
+            siblingCandidates = siblings,
+            siblingSyncEligible = eligible,
         )
         }
         thresholds = derived.thresholds
@@ -530,6 +622,8 @@ class AppState(val context: Context) {
         fastChargeBaseline = derived.fastChargeConfig
         fastChargeConfig = derived.fastChargeConfig
         fastChargeSupported = derived.fastChargeSupported
+        siblingEntryCandidates = derived.siblingCandidates
+        siblingSyncEligible = derived.siblingSyncEligible
         // The slider baseline is the loaded image's own shutdown threshold: an imported endpoint
         // image carries 2800, while the current stock image (and old runtime sysfs) reads 3000.
         // The runtime reading is only a fallback for layouts that expose no threshold node.
@@ -546,17 +640,22 @@ class AppState(val context: Context) {
             shutdownTouched = restored.getBoolean(KEY_BUNDLE_SHUTDOWN_TOUCHED, shutdownTarget != shutdownBaseline)
             val canOc = refreshSupport.found && refreshSupport.has120 && refreshSupport.whitelisted
             refreshTargetHz = restored.getInt(KEY_BUNDLE_REFRESH, 0).takeIf { it in 120..175 && canOc }?.takeIf { it != 120 } ?: 0
-            val rawValues = HashMap<String, Int>()
-            for (part in restored.getString(KEY_BUNDLE_FAST_VALUES, "").orEmpty().split(',')) {
-                val kv = part.split(':')
-                val v = kv.getOrNull(1)?.toIntOrNull()
-                if (kv.size == 2 && v != null && FastChargeEditor.isValidControlLevel(kv[0], v)) rawValues[kv[0]] = v
+            val ds = profileForEntry?.dataset
+            if (ds != null) {
+                val rawValues = HashMap<String, Int>()
+                for (part in restored.getString(KEY_BUNDLE_FAST_VALUES, "").orEmpty().split(',')) {
+                    val kv = part.split(':')
+                    val v = kv.getOrNull(1)?.toIntOrNull()
+                    if (kv.size == 2 && v != null && FastChargeEditor.isValidControlLevel(kv[0], v, ds)) rawValues[kv[0]] = v
+                }
+                val rawToggles = restored.getString(KEY_BUNDLE_FAST_TOGGLES, "").orEmpty()
+                    .split(',').filter { FastChargeEditor.isValidToggle(it, ds) }.associateWith { true }
+                val rawRestore = restored.getString(KEY_BUNDLE_FAST_RESTORE, "").orEmpty()
+                    .split(',').filter { FastChargeEditor.isValidToggle(it, ds) }.toSet()
+                fastChargeConfig = FastChargeConfig(rawValues, rawToggles, rawRestore)
+            } else {
+                fastChargeConfig = derived.fastChargeConfig
             }
-            val rawToggles = restored.getString(KEY_BUNDLE_FAST_TOGGLES, "").orEmpty()
-                .split(',').filter { FastChargeEditor.isValidToggle(it) }.associateWith { true }
-            val rawRestore = restored.getString(KEY_BUNDLE_FAST_RESTORE, "").orEmpty()
-                .split(',').filter { FastChargeEditor.isValidToggle(it) }.toSet()
-            fastChargeConfig = FastChargeConfig(rawValues, rawToggles, rawRestore)
         }
         resetWriteConfirmations()
         val recognizedPanels = refreshSupport.profiles.joinToString("/").ifEmpty { device.panelName ?: "-" }
@@ -588,14 +687,16 @@ class AppState(val context: Context) {
         val refresh = refreshTargetHz
         val panel = device.panelName
         val battery = device.batteryType
+        val profile = activeProfile
         // Only a config that differs from the image's detected baseline is a real edit. Importing
         // an already-finished image therefore schedules no fast-charge work at all.
-        val fastCharge = fastChargeConfig.takeIf { it != fastChargeBaseline }
+        val fastCharge = if (profile != null) fastChargeConfig.takeIf { it != fastChargeBaseline } else null
+        val extraEntries = if (syncSiblingEntries) siblingEntryCandidates else emptyList()
         planning = true
         planJob = scope.launch {
             try {
                 val p = withContext(Dispatchers.IO) {
-                    Engine.buildPlan(img, entry, hmbird, shutdown, refresh, panel, battery, fastCharge)
+                    Engine.buildPlan(img, entry, hmbird, shutdown, refresh, panel, battery, fastCharge, profile, extraEntries)
                 }
                 if (version != planVersion || image !== img) return@launch
                 plan = p
@@ -625,25 +726,28 @@ class AppState(val context: Context) {
         shutdownTouched = shutdownTarget != shutdownBaseline
         schedulePlan()
     }
+
     fun updateRefreshTarget(hz: Int) {
         if (busy || !(hz == 0 || hz in 120..175)) return
         refreshTargetHz = if (hz == 120) 0 else hz
         schedulePlan()
     }
     fun setFastChargeLevel(id: String, level: Int) {
-        if (busy || !FastChargeEditor.isValidControlLevel(id, level)) return
-        fastChargeConfig = FastChargeEditor.withControlLevel(fastChargeConfig, fastChargeBaseline, id, level)
+        val ds = activeProfile?.dataset ?: return
+        if (busy || !FastChargeEditor.isValidControlLevel(id, level, ds)) return
+        fastChargeConfig = FastChargeEditor.withControlLevel(fastChargeConfig, fastChargeBaseline, id, level, ds)
         schedulePlan()
     }
     /** Synchronises every control in one purpose group to the same absolute level. */
     fun setFastChargeGroupLevel(groupId: String, level: Int) {
+        val ds = activeProfile?.dataset ?: return
         if (busy || level !in 0..FastChargeEditor.MAX_LEVEL) return
-        if (FastChargeEditor.groups.none { it.id == groupId }) return
-        fastChargeConfig = FastChargeEditor.withGroupLevel(fastChargeConfig, fastChargeBaseline, groupId, level)
+        if (ds.groups.none { it.id == groupId }) return
+        fastChargeConfig = FastChargeEditor.withGroupLevel(fastChargeConfig, fastChargeBaseline, groupId, level, ds)
         schedulePlan()
     }
     fun setFastChargeToggle(id: String, on: Boolean) {
-        if (busy || !FastChargeEditor.isValidToggle(id)) return
+        if (busy || !FastChargeEditor.isValidToggle(id, fastChargeDataset)) return
         val baseOn = fastChargeBaseline.toggles[id] == true
         val nextToggles = fastChargeConfig.toggles.toMutableMap()
         val nextRestore = fastChargeConfig.restoreToggles.toMutableSet()
@@ -659,9 +763,44 @@ class AppState(val context: Context) {
         fastChargeConfig = fastChargeConfig.copy(toggles = nextToggles, restoreToggles = nextRestore)
         schedulePlan()
     }
+    /** Undo THIS session's fast-charge edits: back to the loaded image snapshot (not global zero). */
     fun resetFastCharge() {
         if (busy) return
         fastChargeConfig = fastChargeBaseline
+        schedulePlan()
+    }
+
+    /** Explicit "write official factory values of this lineage's profile" action. */
+    fun restoreOfficialFactoryFastCharge() {
+        val profile = activeProfile ?: return
+        if (busy || !fastChargeSupported) return
+        val ds = profile.dataset
+        fastChargeConfig = FastChargeConfig(
+            values = ds.controls.associate { it.id to 0 },
+            toggles = emptyMap(),
+            restoreToggles = ds.toggles.map { it.id }.toSet(),
+        )
+        schedulePlan()
+    }
+
+    /** Manual lineage override (null returns to auto detection); re-reads image state under that profile. */
+    fun selectLineageOverride(lineage: Lineage?) {
+        if (busy || lineageOverride == lineage) return
+        lineageOverride = lineage
+        io { refreshEntry() }
+    }
+
+    fun selectEntry(idx: Int) {
+        val img = image ?: return
+        if (busy || idx !in img.image.entries.indices || idx == selectedEntry) return
+        selectedEntry = idx
+        autoTargetReason = "手动选择条目 #$idx"
+        io { refreshEntry() }
+    }
+
+    fun updateSyncSiblingEntries(on: Boolean) {
+        if (busy || syncSiblingEntries == on) return
+        siblingSyncUserChoice = on
         schedulePlan()
     }
 
@@ -1284,6 +1423,9 @@ class AppState(val context: Context) {
         const val KEY_BUNDLE_FAST_VALUES = "dtbo_session_fast_values"
         const val KEY_BUNDLE_FAST_TOGGLES = "dtbo_session_fast_toggles"
         const val KEY_BUNDLE_FAST_RESTORE = "dtbo_session_fast_restore"
+        const val KEY_BUNDLE_LINEAGE_OVERRIDE = "dtbo_session_lineage_override"
+        const val KEY_BUNDLE_SYNC_SIBLINGS = "dtbo_session_sync_siblings"
+        const val KEY_BUNDLE_SYNC_SIBLINGS_CHOICE = "dtbo_session_sync_siblings_choice"
         const val KEY_UPDATE_LAST_CHECK = "update_last_check_ms"
         const val KEY_UPDATE_IGNORED_TAG = "update_ignored_tag"
         const val KEY_BUNDLE_TAB = "dtbo_session_tab"

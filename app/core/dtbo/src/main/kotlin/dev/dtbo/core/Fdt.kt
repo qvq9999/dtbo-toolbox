@@ -59,36 +59,37 @@ class FdtBlob(
 ) {
     fun serialize(): ByteArray {
         val strings = LinkedHashMap<String, Int>()
-        val stringsOut = ArrayList<Byte>()
+        val stringsOut = java.io.ByteArrayOutputStream()
         fun intern(name: String): Int {
             val e = strings[name]
             if (e != null) return e
-            val off = stringsOut.size
+            val off = stringsOut.size()
             strings[name] = off
-            for (b in name.encodeToByteArray()) stringsOut.add(b)
-            stringsOut.add(0)
+            stringsOut.write(name.encodeToByteArray())
+            stringsOut.write(0)
             return off
         }
 
-        val struct = ArrayList<Byte>()
+        val struct = java.io.ByteArrayOutputStream()
         fun be32(v: Int) {
-            struct.add(((v ushr 24) and 0xff).toByte())
-            struct.add(((v ushr 16) and 0xff).toByte())
-            struct.add(((v ushr 8) and 0xff).toByte())
-            struct.add((v and 0xff).toByte())
+            struct.write((v ushr 24) and 0xff)
+            struct.write((v ushr 16) and 0xff)
+            struct.write((v ushr 8) and 0xff)
+            struct.write(v and 0xff)
         }
-        fun pad4(n: Int) { repeat((4 - (n and 3)) and 3) { struct.add(0) } }
+        fun pad4(n: Int) { repeat((4 - (n and 3)) and 3) { struct.write(0) } }
 
         fun emit(node: FdtNode) {
             be32(FDT_BEGIN_NODE)
-            for (b in node.name.encodeToByteArray()) struct.add(b)
-            struct.add(0)
-            pad4(4 + node.name.encodeToByteArray().size + 1)
+            val nameBytes = node.name.encodeToByteArray()
+            struct.write(nameBytes)
+            struct.write(0)
+            pad4(4 + nameBytes.size + 1)
             for (p in node.props) {
                 be32(FDT_PROP)
                 be32(p.value.size)
                 be32(intern(p.name))
-                for (b in p.value) struct.add(b)
+                struct.write(p.value)
                 pad4(p.value.size)
             }
             for (c in node.children) emit(c)
@@ -97,13 +98,15 @@ class FdtBlob(
         emit(root)
         be32(FDT_END)
 
+        val structBytes = struct.toByteArray()
+        val stringsBytes = stringsOut.toByteArray()
         var reserveBytes = reserve
         while (reserveBytes.size % 8 != 0) reserveBytes += 0
         val headerSize = 40
         val offRsv = headerSize
         val offStruct = align(offRsv + reserveBytes.size, 4)
-        val offStrings = align(offStruct + struct.size, 1)
-        val total = align(offStrings + stringsOut.size, 4)
+        val offStrings = align(offStruct + structBytes.size, 1)
+        val total = align(offStrings + stringsBytes.size, 4)
         val out = ByteArray(total)
         fun w32(off: Int, v: Int) {
             out[off] = ((v ushr 24) and 0xff).toByte(); out[off + 1] = ((v ushr 16) and 0xff).toByte()
@@ -111,10 +114,10 @@ class FdtBlob(
         }
         w32(0, FDT_MAGIC); w32(4, total); w32(8, offStruct); w32(12, offStrings); w32(16, offRsv)
         w32(20, version); w32(24, lastCompVersion); w32(28, bootCpuidPhys)
-        w32(32, stringsOut.size); w32(36, struct.size)
+        w32(32, stringsBytes.size); w32(36, structBytes.size)
         System.arraycopy(reserveBytes, 0, out, offRsv, reserveBytes.size)
-        for (i in struct.indices) out[offStruct + i] = struct[i]
-        for (i in stringsOut.indices) out[offStrings + i] = stringsOut[i]
+        System.arraycopy(structBytes, 0, out, offStruct, structBytes.size)
+        System.arraycopy(stringsBytes, 0, out, offStrings, stringsBytes.size)
         return out
     }
 

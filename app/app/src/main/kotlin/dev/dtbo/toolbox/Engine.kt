@@ -9,7 +9,12 @@ import dev.dtbo.core.FastChargeConfig
 import dev.dtbo.core.FastChargeEditor
 import dev.dtbo.core.HmbirdPatcher
 import dev.dtbo.core.HmbirdScan
+import dev.dtbo.core.ImageAssessment
+import dev.dtbo.core.ImageLineageDetector
 import dev.dtbo.core.PowerEditor
+import dev.dtbo.core.TuningProfile
+import dev.dtbo.core.TuningProfiles
+import dev.dtbo.core.fdtTreesEqual
 import dev.dtbo.core.DisplayEditor
 import dev.dtbo.core.sha256Hex
 import dev.dtbo.core.u32s
@@ -29,13 +34,18 @@ data class DeviceInfo(
     val dtboDevice: String = "", val soc: String = "-", val dtboIdx: String = "",
     val panelName: String? = null, val bootUnlocked: Boolean = false,
     val batteryType: String? = null, val runtimeVbatUvMv: Int? = null,
+    val pcbHwIds: List<Long> = emptyList(),
 )
 
 data class LoadedImage(
     val sourceName: String, val raw: ByteArray, val image: DtboImage, val avb: AvbFooter?,
+    val assessment: ImageAssessment? = null,
+    val blobs: List<FdtBlob> = emptyList(),
 ) {
     val sha256: String get() = sha256Hex(raw)
     val fromPartition: Boolean get() = sourceName.startsWith("partition:")
+    /** Cached parsed entry; avoids re-parsing the same 1.2 MB FDT across import/UI/plan paths. */
+    fun blob(index: Int): FdtBlob = blobs.getOrNull(index) ?: FdtBlob.parse(image.entries[index].dtBytes)
 }
 
 data class PatchPlan(
@@ -151,6 +161,8 @@ object Engine {
         val batteryText = if (root) {
             su("printf 'BT='; cat /sys/class/oplus_chg/battery/battery_type 2>/dev/null; printf '\\nUV='; cat /sys/class/oplus_chg/battery/vbat_uv 2>/dev/null; printf '\\n'", 8).text
         } else ""
+        val pcbHw = Regex("PcbVersion-0x([0-9a-fA-F]+)").find(cmdline)?.groupValues?.get(1)?.toLongOrNull(16)
+            ?.let { listOf(it) } ?: emptyList()
         val batteryType = Regex("(?:^|\\n)BT=([^\\r\\n]*)").find(batteryText)?.groupValues?.get(1)?.trim()
             ?.takeIf { Regex("^[A-Za-z0-9_,.+-]{1,64}$").matches(it) }
         val runtimeVbatUv = Regex("(?:^|\\n)UV=(\\d+)").find(batteryText)?.groupValues?.get(1)?.toIntOrNull()
@@ -163,6 +175,7 @@ object Engine {
             dtboIdx = boot.dtboIdx,
             panelName = panel,
             bootUnlocked = root && boot.isUnlockedOrange,
+            pcbHwIds = pcbHw,
             batteryType = batteryType,
             runtimeVbatUvMv = runtimeVbatUv,
         )
@@ -173,10 +186,11 @@ object Engine {
 
     fun loadFromBytes(name: String, bytes: ByteArray): LoadedImage {
         val img = DtboImage.parse(bytes, sha256Hex(bytes))
-        // DtboImage.parse validates every FDT header; parse each complete tree too so a malformed
-        // entry is rejected before it replaces the current editing session.
-        img.entries.forEach { FdtBlob.parse(it.dtBytes) }
-        return LoadedImage(name, bytes, img, DtboImage.findAvbFooter(bytes))
+        // Parse each complete tree exactly once and reuse it for validation, lineage assessment,
+        // entry summaries, sibling detection and plan comparison.
+        val blobs = img.entries.map { FdtBlob.parse(it.dtBytes) }
+        val assessment = ImageLineageDetector.assess(img, blobs)
+        return LoadedImage(name, bytes, img, DtboImage.findAvbFooter(bytes), assessment, blobs)
     }
 
     class PlanException(message: String) : Exception(message)
@@ -187,7 +201,7 @@ object Engine {
     fun entrySummary(image: LoadedImage, index: Int): String {
         val e = image.image.entries[index]
         return runCatching {
-            val b = FdtBlob.parse(e.dtBytes)
+            val b = image.blob(index)
             val pid = b.root.prop("oplus,project-id")?.value?.takeIf { it.isNotEmpty() && it.size % 4 == 0 }
                 ?.u32s()?.joinToString(" ") { "0x%x".format(it) } ?: "-"
             val hwid = b.root.prop("oplus,hw-id")?.value?.u32s()?.joinToString(" ") { "0x%x".format(it) } ?: "-"
@@ -196,43 +210,68 @@ object Engine {
         }.getOrElse { "#$index  id=0x%x rev=0x%x  (FDT parse failed: %s)".format(e.id, e.rev, it.message) }
     }
 
+    @JvmOverloads
     fun buildPlan(
         base: LoadedImage, entryIndex: Int, hmbirdOn: Boolean,
         shutdownTargetMv: Int?, refreshTargetHz: Int, panelName: String?, batteryType: String? = null,
         fastCharge: FastChargeConfig? = null,
+        profile: TuningProfile? = null,
+        extraEntryIndices: List<Int> = emptyList(),
     ): PatchPlan {
         if (entryIndex !in base.image.entries.indices) throw PlanException("条目序号越界")
-        val blob = FdtBlob.parse(base.image.entries[entryIndex].dtBytes)
-        val changes = ArrayList<Change>()
-        val notes = ArrayList<String>()
-        var hmbirdScan: HmbirdScan? = null
-        if (hmbirdOn) {
-            hmbirdScan = HmbirdPatcher.apply(blob, changes)
-            if (!hmbirdScan.applied && !hmbirdScan.alreadyPresent) notes.add(hmbirdScan.message)
+        val effectiveProfile = profile ?: TuningProfiles.forLineage(base.assessment?.lineage)
+        if (fastCharge != null && fastCharge.isTouched && effectiveProfile == null) {
+            throw PlanException("未确认系统版本标尺，拒绝写入快充参数（请先在识别卡片确认底包版本）")
         }
-        if (fastCharge != null && fastCharge.isTouched) {
-            FastChargeEditor.apply(blob, fastCharge, changes)
-        }
-        if (shutdownTargetMv != null) {
-            // Product placement: default charger nodes plus existing runtime profile deep_uv;
-            // do not synthesize whole sibling profile clones into parent nodes here.
-            PowerEditor.setShutdownVoltage(blob, shutdownTargetMv, changes, batteryType)
-        }
-        if (refreshTargetHz == 0 || refreshTargetHz == 120) {
-            // Selecting the official default must also undo a product/overclocked timing set that
-            // the loaded baseline already carried; on a stock image this is a no-op.
-            DisplayEditor.restoreStock(blob, panelName, changes, autoDiscover = true)
-        } else {
-            val n = DisplayEditor.overclock(blob, panelName, refreshTargetHz, changes, autoDiscover = true)
-            if (n == 0) notes.add("屏幕超频仅适配 AB849 P1 A0022 成品面板，当前条目未命中")
-        }
-
+        val targets = (listOf(entryIndex) + extraEntryIndices.filter { it in base.image.entries.indices && it != entryIndex }).distinct()
         val newEntries = base.image.entries.map { it.copy(custom = it.custom.copyOf(), dtBytes = it.dtBytes.copyOf()) }.toMutableList()
-        if (changes.isNotEmpty()) {
-            newEntries[entryIndex].dtBytes = blob.serialize()
-            notes.add("仅改写了条目 #$entryIndex；其余条目逐字节保持")
+        val allChanges = ArrayList<Change>()
+        val notes = ArrayList<String>()
+        var primaryHmbirdScan: HmbirdScan? = null
+
+        for (idx in targets) {
+            val entry = base.image.entries[idx]
+            val blob = FdtBlob.parse(entry.dtBytes)
+            val changes = ArrayList<Change>()
+            if (hmbirdOn) {
+                val hs = HmbirdPatcher.apply(blob, changes)
+                if (idx == entryIndex) {
+                    primaryHmbirdScan = hs
+                    if (!hs.applied && !hs.alreadyPresent) notes.add(hs.message)
+                }
+            }
+            if (fastCharge != null && fastCharge.isTouched && effectiveProfile != null) {
+                FastChargeEditor.apply(blob, fastCharge, changes, effectiveProfile.dataset)
+            }
+            if (shutdownTargetMv != null) {
+                PowerEditor.setShutdownVoltage(
+                    blob, shutdownTargetMv, changes, batteryType,
+                    effectiveProfile?.restrictUnknownBatteryToDefault ?: false,
+                )
+            }
+            if (refreshTargetHz == 0 || refreshTargetHz == 120) {
+                DisplayEditor.restoreStock(
+                    blob, panelName, changes, autoDiscover = true,
+                    restoreBacklightProp = effectiveProfile?.restoreBacklightCheckOnDefault ?: true,
+                )
+            } else {
+                val n = DisplayEditor.overclock(blob, panelName, refreshTargetHz, changes, autoDiscover = true)
+                if (n == 0) notes.add("屏幕超频仅适配 AB849 P1 A0022 成品面板，当前条目未命中")
+            }
+            // Byte-exact revert guarantee: when the resulting tree equals the loaded entry's
+            // original tree, reuse original bytes (skip FDT string-table canonicalization).
+            if (changes.isNotEmpty() && fdtTreesEqual(blob.root, base.blob(idx).root)) {
+                newEntries[idx].dtBytes = entry.dtBytes.copyOf()
+            } else if (changes.isNotEmpty()) {
+                newEntries[idx].dtBytes = blob.serialize()
+            }
+            if (idx == entryIndex) allChanges.addAll(changes) else allChanges.addAll(changes.map { it.copy(path = "entry#$idx " + it.path) })
+        }
+        val changedEntries = targets.filter { !newEntries[it].dtBytes.contentEquals(base.image.entries[it].dtBytes) }
+        if (changedEntries.isNotEmpty()) {
+            notes.add("改写了条目 ${changedEntries.sorted().joinToString(", ") { "#$it" }}；其余条目逐字节保持")
         } else {
-            notes.add("没有改动：输出与输入相同")
+            notes.add("没有改动：各条目 DTB 保持原始字节（输出容器仅去除尾部旧 AVB 以便重签）")
         }
         val rebuilt = DtboImage(base.image.headerSize, base.image.entrySize, base.image.pageSize, base.image.headerVersion, newEntries, ByteArray(0))
         val patched = rebuilt.serialize()
@@ -240,12 +279,12 @@ object Engine {
         val check = DtboImage.parse(patched)
         if (check.entries.size != base.image.entries.size) throw PlanException("内部校验失败：条目数量变化")
         for (i in check.entries.indices) {
-            if (i != entryIndex && !check.entries[i].dtBytes.contentEquals(base.image.entries[i].dtBytes)) {
+            if (i !in targets && !check.entries[i].dtBytes.contentEquals(base.image.entries[i].dtBytes)) {
                 throw PlanException("内部校验失败：条目 #$i 被意外改动")
             }
         }
         notes.add("导出/刷入时使用原 AVB 元数据与 AOSP testkey 重签")
-        return PatchPlan(entryIndex, patched, changes, hmbirdScan, notes)
+        return PatchPlan(entryIndex, patched, allChanges, primaryHmbirdScan, notes)
     }
 
     fun thresholds(blob: FdtBlob) = PowerEditor.thresholds(blob)

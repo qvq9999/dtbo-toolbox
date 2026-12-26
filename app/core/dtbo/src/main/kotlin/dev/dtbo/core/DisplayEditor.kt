@@ -244,7 +244,11 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
      * A stock image is already in this state (no-op); a product or previously overclocked image
      * gets real edits, so choosing "默认" actually removes the overclock instead of ignoring it.
      */
-    fun restoreStock(blob: FdtBlob, panelName: String?, changes: MutableList<Change>, autoDiscover: Boolean = false): Int {
+    @JvmOverloads
+    fun restoreStock(
+        blob: FdtBlob, panelName: String?, changes: MutableList<Change>, autoDiscover: Boolean = false,
+        restoreBacklightProp: Boolean = true,
+    ): Int {
         val support = scan(blob, panelName, autoDiscover)
         if (!support.whitelisted) return 0
         if (support.targets.isEmpty() || !support.targets.all { it == PANEL_AB849_A0022 }) return 0
@@ -257,7 +261,9 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
         val variantNames = setOf(panel.name, panel.name + "_t0evt", panel.name + "_bigdc", panel.name + "_smalldc")
         val targetPanels = blob.root.walk().map { it.second }
             .filter { it.name in variantNames && it.child(TIMINGS) != null }.toList()
-        val missingBacklight = targetPanels.filter { it.prop(ReplicaDisplayStockData.BACKLIGHT_CHECK_DISABLE) == null }
+        // Some lineages (e.g. official 16.10.500) never shipped this property; adding it there is not
+        // restoring factory data. Only restore it on profiles where stock carries it.
+        val missingBacklight = if (restoreBacklightProp) targetPanels.filter { it.prop(ReplicaDisplayStockData.BACKLIGHT_CHECK_DISABLE) == null } else emptyList()
         if (timingsAlready && missingBacklight.isEmpty()) return baseline.size
 
         val oldNames = current.joinToString(",") { it.name }

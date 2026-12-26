@@ -93,6 +93,8 @@ import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import dev.dtbo.core.Change
 import dev.dtbo.core.FastChargeConfig
 import dev.dtbo.core.FastChargeEditor
+import dev.dtbo.core.Lineage
+import dev.dtbo.core.TuningProfiles
 import dev.dtbo.core.PowerEditor
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.NonCancellable
@@ -312,6 +314,31 @@ private fun ActionButton(text: String, modifier: Modifier = Modifier, enabled: B
     }
 }
 
+/** Compact equal-width choice chip for dense selection rows (lineage / entry index). */
+@Composable
+private fun CompactChoiceChip(
+    text: String, selected: Boolean, enabled: Boolean,
+    modifier: Modifier = Modifier, onClick: () -> Unit,
+) {
+    val cs = COUITheme.colorScheme
+    Box(
+        modifier = modifier
+            .height(30.dp)
+            .clip(RoundedCornerShape(9.dp))
+            .background(if (selected) cs.primary else cs.primary.copy(alpha = 0.10f))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            style = COUITheme.textStyles.bodyXS.copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
+            color = if (selected) cs.onPrimary else cs.primary,
+            maxLines = 1,
+        )
+    }
+}
+
 @Composable
 private fun FeatureCard(
     title: String, subtitle: String? = null, icon: ImageVector, tint: Color, modifier: Modifier = Modifier,
@@ -454,7 +481,7 @@ private fun FastChargeGroupSection(state: AppState, group: FastChargeEditor.Fast
                     modifier = Modifier.padding(top = 10.dp),
                 )
                 for (id in group.controlIds) {
-                    val c = FastChargeEditor.control(id) ?: continue
+                    val c = FastChargeEditor.control(id, state.fastChargeDataset) ?: continue
                     DiscreteLevelSlider(
                         id = c.id, label = c.label,
                         value = fc.values[c.id] ?: 0, levelCount = FastChargeEditor.LEVEL_COUNT,
@@ -544,6 +571,14 @@ private fun OverviewPage(state: AppState, onPick: () -> Unit) {
                     )
                 }
                 item {
+                    val a = img.assessment
+                    BasicComponent(
+                        title = "底包识别",
+                        summary = if (a != null) "${a.lineage.label} · ${a.sourceLabel}" else "未识别",
+                        startAction = { IconBubble(COUIIcons.Layers, cs.primary, 32.dp) },
+                    )
+                }
+                item {
                     BasicComponent(
                         title = "结构", summary = "${img.raw.size} 字节 · ${img.image.entries.size} 条目 · page ${img.image.pageSize}",
                         startAction = { IconBubble(COUIIcons.Layers, cs.primary, 32.dp) },
@@ -571,15 +606,15 @@ private fun OverviewPage(state: AppState, onPick: () -> Unit) {
 private fun friendlyName(c: Change): String {
     if (c.property.startsWith("level:")) {
         val id = c.property.removePrefix("level:")
-        return FastChargeEditor.controls.firstOrNull { it.id == id }?.label ?: "快充档位"
+        return TuningProfiles.findControlLabel(id) ?: "快充档位"
     }
     if (c.property.startsWith("struct:")) {
         val id = c.property.removePrefix("struct:")
-        return FastChargeEditor.toggleLabel(id) ?: "配套结构项"
+        return TuningProfiles.findToggleLabel(id) ?: "配套结构项"
     }
     if (c.property.startsWith("restore:")) {
         val id = c.property.removePrefix("restore:")
-        return "恢复 " + (FastChargeEditor.toggleLabel(id) ?: "配套结构项")
+        return "恢复 " + (TuningProfiles.findToggleLabel(id) ?: "配套结构项")
     }
     return when {
         c.module == "风驰" -> "风驰类型节点"
@@ -612,11 +647,44 @@ private fun ModifyPage(state: AppState) {
         return
     }
     val summary = state.entrySummaries.getOrNull(state.selectedEntry) ?: ""
+    val assessment = state.imageAssessment
+    val isAuto = state.lineageOverride == null
+    val syncNote = if (state.syncSiblingEntries) " · 同步 #${state.siblingEntryCandidates.joinToString("#")}" else ""
     FeatureCard(
-        title = "自动识别目标", subtitle = "${state.autoTargetReason} → 条目 #${state.selectedEntry}", icon = COUIIcons.Ok, tint = cs.primary,
-        trailing = { Pill("已自动选中", cs.primary) },
+        title = "自动识别目标", subtitle = "${state.autoTargetReason} → #${state.selectedEntry}$syncNote", icon = COUIIcons.Ok, tint = cs.primary,
+        trailing = { Pill(if (isAuto) "自动" else "手动", cs.primary) },
     ) {
-        Text(summary, style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace), color = cs.labelSecondary, modifier = Modifier.padding(top = 6.dp), maxLines = 2)
+        Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            val tag = if (assessment?.hasJzmodTag == true) " · 第三方标记" else ""
+            val warn = if (assessment?.warnings?.isNotEmpty() == true) " · ⚠ 特征混杂" else ""
+            Text(
+                "底包 ${state.activeLineage.label}$tag$warn",
+                style = COUITheme.textStyles.bodyXS, color = if (warn.isEmpty()) cs.labelSecondary else AccentAmber,
+                modifier = Modifier.weight(1f), maxLines = 1,
+            )
+            if (state.siblingEntryCandidates.isNotEmpty()) {
+                Text("同步", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary)
+                Switch(
+                    checked = state.syncSiblingEntries,
+                    onCheckedChange = { state.updateSyncSiblingEntries(it) },
+                    enabled = !state.busy,
+                    modifier = Modifier.height(28.dp),
+                )
+            }
+        }
+        Text(summary, style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace), color = cs.labelSecondary, modifier = Modifier.padding(top = 2.dp), maxLines = 1)
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("标尺", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary)
+            CompactChoiceChip("自动", isAuto, !state.busy, Modifier.weight(1f)) { state.selectLineageOverride(null) }
+            CompactChoiceChip("c16", state.activeLineage == Lineage.SUN_C16_16_10_500 && !isAuto, !state.busy, Modifier.weight(1f)) { state.selectLineageOverride(Lineage.SUN_C16_16_10_500) }
+            CompactChoiceChip("c17", state.activeLineage == Lineage.SUN_C17_300 && !isAuto, !state.busy, Modifier.weight(1f)) { state.selectLineageOverride(Lineage.SUN_C17_300) }
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("条目", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary)
+            for (i in img.image.entries.indices) {
+                CompactChoiceChip("#$i", state.selectedEntry == i, !state.busy, Modifier.weight(1f)) { state.selectEntry(i) }
+            }
+        }
     }
 
     Spacer(Modifier.height(8.dp))
@@ -628,7 +696,7 @@ private fun ModifyPage(state: AppState) {
         title = "风驰 HMBird",
         subtitle = when {
             scan == null -> "未扫描"
-            scan.alreadyPresent -> "已存在节点"
+            scan.alreadyPresent -> "镜像已内置风驰节点（只读，无需重复插入）"
             scan.targetFragments.isNotEmpty() -> "${scan.targetFragments.joinToString()} · HMBIRD_OGKI"
             else -> "未找到兼容锚点"
         },
@@ -642,27 +710,15 @@ private fun ModifyPage(state: AppState) {
     val shownVbatUv = state.thresholds.firstOrNull { it.name == "oplus_spec,vbat_uv_thr_mv" }?.value?.toInt() ?: state.device.runtimeVbatUvMv
     val shutdownLowEnd = PowerEditor.PRODUCT_TARGET_MV
     val shutdownBase = state.shutdownBaseMv
-    // Left = lowest (2800 mV), right = the loaded image's baseline (larger voltage).
-    val shutdownSpan = shutdownBase - shutdownLowEnd
-    val levelMax = FastChargeEditor.LEVEL_COUNT - 1
-    fun shutdownTargetForLevel(level: Int): Int =
-        if (shutdownSpan == 0) shutdownLowEnd
-        else Math.round(shutdownLowEnd + shutdownSpan.toDouble() * level / levelMax).toInt()
-            .coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
-    fun shutdownLevelForTarget(): Int = when {
-        // An endpoint image already sits at the 2800 mV floor (zero-length range): keep the knob
-        // at the right end instead of collapsing it to the left.
-        shutdownSpan == 0 -> levelMax
-        !state.shutdownIsTouched -> levelMax
-        else -> Math.round((state.shutdownTarget - shutdownLowEnd).toDouble() / shutdownSpan * levelMax)
-            .toInt().coerceIn(0, levelMax)
-    }
-    FeatureCard(title = "关机阈值", subtitle = "基线 ${shutdownBase} mV · 最低 ${shutdownLowEnd} mV · 镜像阈值 ${shownVbatUv ?: "-"} mV", icon = COUIIcons.Lock, tint = cs.primary) {
+    val shutdownCeiling = shutdownUiCeilingMv(shutdownBase)
+    FeatureCard(title = "关机阈值", subtitle = "基线 ${shutdownBase} mV · 可调 ${shutdownLowEnd}–${shutdownCeiling} mV · 镜像阈值 ${shownVbatUv ?: "-"} mV", icon = COUIIcons.Lock, tint = cs.primary) {
         DiscreteLevelSlider(
             id = "shutdown", label = "关机阈值",
-            value = shutdownLevelForTarget(), levelCount = FastChargeEditor.LEVEL_COUNT,
-            enabled = !state.busy, valueText = { lv -> "${shutdownTargetForLevel(lv)} mV" },
-            onCommit = { lv -> state.updateShutdownTarget(shutdownTargetForLevel(lv)) },
+            value = shutdownSliderLevel(state.shutdownTarget, shutdownBase, state.shutdownIsTouched),
+            levelCount = FastChargeEditor.LEVEL_COUNT,
+            enabled = !state.busy,
+            valueText = { lv -> "${shutdownTargetForSliderLevel(lv, shutdownBase)} mV" },
+            onCommit = { lv -> state.updateShutdownTarget(shutdownTargetForSliderLevel(lv, shutdownBase)) },
         )
         if (state.device.batteryType != null || state.device.runtimeVbatUvMv != null) {
             Text(
@@ -675,16 +731,19 @@ private fun ModifyPage(state: AppState) {
     Spacer(Modifier.height(8.dp))
     var fastTab by remember { mutableStateOf("wired") }
     val fc = state.fastChargeConfig
-    val fcCount = fc.values.size + fc.toggles.count { it.value } + fc.restoreToggles.size
+    val ds = state.fastChargeDataset
+    val fcDeltaCount = state.fastChargeUserDeltaCount
+    var confirmFactoryFast by remember(state.image?.sha256, state.selectedEntry, state.activeLineage) { mutableStateOf(false) }
     FeatureCard(
         title = "快充自定义",
         subtitle = when {
-            !state.fastChargeSupported -> "未识别到原版 c17 快充布局"
-            !fc.isTouched -> "点按分组：整组同步 / 单项微调"
-            else -> "已调整 $fcCount 项 · 点按分组调整"
+            !state.fastChargeSupported && state.activeProfile == null -> "未确认系统版本标尺，快充已锁定（可在上方手动选择）"
+            !state.fastChargeSupported -> "未识别到当前版本 Profile 的快充布局"
+            fcDeltaCount == 0 -> "镜像状态：${state.imageAssessment?.sourceLabel ?: "已载入"} · 滑块/开关显示镜像当前位置"
+            else -> "本次相对镜像原稿调整了 $fcDeltaCount 项 · 点按分组修改"
         },
         icon = COUIIcons.Lock, tint = cs.primary,
-        trailing = { Pill(if (fc.isTouched) "$fcCount 项" else "原厂", if (fc.isTouched) cs.primary else cs.labelSecondary) },
+        trailing = { Pill(if (fcDeltaCount > 0) "$fcDeltaCount 项改动" else "无改动", if (fcDeltaCount > 0) cs.primary else cs.labelSecondary) },
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             for ((id, label) in FastChargeEditor.tabs) {
@@ -694,13 +753,13 @@ private fun ModifyPage(state: AppState) {
                 )
             }
         }
-        for (group in FastChargeEditor.groups.filter { it.tab == fastTab }) {
+        for (group in ds.groups.filter { it.tab == fastTab }) {
             key(group.id) { FastChargeGroupSection(state, group, fc) }
         }
-        val tabToggles = FastChargeEditor.toggles.filter { it.tab == fastTab }
+        val tabToggles = ds.toggles.filter { it.tab == fastTab }
         if (tabToggles.isNotEmpty()) {
             Text(
-                "配套结构开关",
+                "配套结构开关（仅列当前版本适用的项）",
                 style = COUITheme.textStyles.bodyS.copy(fontWeight = FontWeight.Medium),
                 color = cs.labelSecondary,
                 modifier = Modifier.padding(top = 12.dp),
@@ -717,7 +776,27 @@ private fun ModifyPage(state: AppState) {
             }
         }
         Spacer(Modifier.height(10.dp))
-        ActionButton("恢复默认", modifier = Modifier.fillMaxWidth(), enabled = !state.busy && fc.isTouched, style = "soft", onClick = { state.resetFastCharge() })
+        ActionButton(
+            "撤销本次快充改动（回到镜像原稿）",
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !state.busy && fcDeltaCount > 0,
+            style = "soft",
+            onClick = { confirmFactoryFast = false; state.resetFastCharge() },
+        )
+        Spacer(Modifier.height(6.dp))
+        ActionButton(
+            if (confirmFactoryFast) "再次点击确认写回官方原厂快充" else "还原官方原厂快充",
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !state.busy && state.fastChargeSupported,
+            style = "soft",
+            onClick = {
+                if (!confirmFactoryFast) confirmFactoryFast = true
+                else { confirmFactoryFast = false; state.restoreOfficialFactoryFastCharge() }
+            },
+        )
+        if (confirmFactoryFast) {
+            Text("确认后会把当前 Profile（${state.activeLineage.label}）的官方原厂值写回快充项；改动预览确认无误后再导出。", style = COUITheme.textStyles.bodyXS, color = AccentAmber, modifier = Modifier.padding(top = 4.dp))
+        }
     }
 
     Spacer(Modifier.height(8.dp))

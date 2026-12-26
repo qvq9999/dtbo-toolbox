@@ -32,7 +32,7 @@ data class ReplicaPropEdit(
     val owner: String,
 )
 
-enum class ReplicaOpType { REMOVE_FRAGMENT, REMOVE_NODE, ADD_NODE, ADD_PROP, REMOVE_PROP }
+enum class ReplicaOpType { REMOVE_FRAGMENT, REMOVE_NODE, ADD_NODE, ADD_PROP, REPLACE_PROP, REMOVE_PROP }
 
 /** One property of an embedded factory node, value kept as Base64 bytes (order preserved). */
 data class ReplicaStockProp(val name: String, val valueB64: String)
@@ -104,10 +104,39 @@ data class FastChargeConfig(
 
     companion object {
         /** Every control at maximum level and every structural switch on = full endpoint replica. */
-        fun maxed(): FastChargeConfig = FastChargeConfig(
-            values = ReplicaProductData.controls.associate { it.id to FastChargeEditor.MAX_LEVEL },
-            toggles = ReplicaProductData.toggles.associate { it.id to true },
-        )
+        fun maxed(): FastChargeConfig = FastChargeEditor.maxed()
+    }
+}
+
+/**
+ * One self-contained set of sliders, groups and structural switches for a specific system lineage.
+ * Level 0 = THIS lineage's official factory bytes (`baseB64`), level 3 = THIS lineage's product
+ * endpoint bytes (`targetB64`). Never share c17 datasets with another lineage's image.
+ */
+data class FastChargeDataset(
+    val controls: List<ReplicaControl>,
+    val toggles: List<ReplicaToggle>,
+    val groups: List<FastChargeEditor.FastChargeGroup>,
+    val propEdits: List<ReplicaPropEdit>,
+    val structOps: List<ReplicaStructOp>,
+) {
+    val propEditsByOwner: Map<String, List<ReplicaPropEdit>> = propEdits.groupBy { it.owner }
+    val structOpsByOwner: Map<String, List<ReplicaStructOp>> = structOps.groupBy { it.owner }
+    init {
+        val controlIds = controls.map { it.id }.toSet()
+        val toggleIds = toggles.map { it.id }.toSet()
+        require(controlIds.size == controls.size) { "控件 id 重复" }
+        require(toggleIds.size == toggles.size) { "开关 id 重复" }
+        require(propEdits.all { it.owner in controlIds }) { "存在未归组快充属性" }
+        require(structOps.all { it.owner in toggleIds }) { "存在未归组配套结构项" }
+        require(groups.map { it.id }.toSet().size == groups.size) { "快充分组 id 重复" }
+        val grouped = groups.flatMap { it.controlIds }
+        require(grouped.size == controls.size && grouped.toSet() == controlIds) { "快充分组必须恰好覆盖全部控件" }
+        require(groups.all { it.controlIds.size >= 2 }) { "快充分组至少包含两项" }
+        for (g in groups) for (id in g.controlIds) {
+            val c = controls.first { it.id == id }
+            require(c.tab == g.tab) { "$id 分组 tab 不一致" }
+        }
     }
 }
 
@@ -132,8 +161,23 @@ object FastChargeEditor {
         val controlIds: List<String>,
     )
 
-    val controls: List<ReplicaControl> get() = ReplicaProductData.controls
-    val toggles: List<ReplicaToggle> get() = ReplicaProductData.toggles
+    val c17Dataset: FastChargeDataset by lazy {
+        FastChargeDataset(
+            controls = ReplicaProductData.controls,
+            toggles = ReplicaProductData.toggles,
+            groups = groups,
+            propEdits = ReplicaProductData.propEdits,
+            structOps = ReplicaProductData.structOps,
+        )
+    }
+
+    fun maxed(ds: FastChargeDataset = c17Dataset): FastChargeConfig = FastChargeConfig(
+        values = ds.controls.associate { it.id to MAX_LEVEL },
+        toggles = ds.toggles.associate { it.id to true },
+    )
+
+    val controls: List<ReplicaControl> get() = c17Dataset.controls
+    val toggles: List<ReplicaToggle> get() = c17Dataset.toggles
     val tabs: List<Pair<String, String>> = listOf("wired" to "有线", "ufcs" to "UFCS", "pps" to "PPS", "battery" to "电池")
 
     /**
@@ -190,29 +234,27 @@ object FastChargeEditor {
         )),
     )
 
-    private val controlById = controls.associateBy { it.id }
-    private val toggleById = toggles.associateBy { it.id }
     private val targetCache = HashMap<String, ByteArray>()
-    private val propEdits: List<ReplicaPropEdit> get() = ReplicaProductData.propEdits
-    private val structOps: List<ReplicaStructOp> get() = ReplicaProductData.structOps
+    private val fragIndexCache = java.util.WeakHashMap<FdtNode, FragIndex>()
+    private fun fragIndex(root: FdtNode): FragIndex = fragIndexCache.getOrPut(root) { FragIndex(root) }
 
     init {
-        require(propEdits.all { it.owner in controlById }) { "存在未归组快充属性" }
-        require(structOps.all { it.owner in toggleById }) { "存在未归组配套结构项" }
-        val grouped = groups.flatMap { it.controlIds }
-        require(groups.map { it.id }.toSet().size == groups.size) { "快充分组 id 重复" }
-        require(grouped.size == controls.size && grouped.toSet() == controlById.keys) { "快充分组必须恰好覆盖全部控件" }
-        require(groups.all { it.controlIds.size >= 2 }) { "快充分组至少包含两项" }
+        c17Dataset // triggers FastChargeDataset validation for the built-in c17 catalog
     }
 
-    fun isValidControlLevel(id: String, level: Int): Boolean =
-        controlById.containsKey(id) && level in 0..MAX_LEVEL
+    @JvmOverloads
+    fun isValidControlLevel(id: String, level: Int, ds: FastChargeDataset = c17Dataset): Boolean =
+        ds.controls.any { it.id == id } && level in 0..MAX_LEVEL
 
-    fun isValidToggle(id: String): Boolean = toggleById.containsKey(id)
+    @JvmOverloads
+    fun isValidToggle(id: String, ds: FastChargeDataset = c17Dataset): Boolean =
+        ds.toggles.any { it.id == id }
 
-    fun control(id: String): ReplicaControl? = controlById[id]
+    @JvmOverloads
+    fun control(id: String, ds: FastChargeDataset = c17Dataset): ReplicaControl? = ds.controls.firstOrNull { it.id == id }
 
-    fun toggleLabel(id: String): String? = toggleById[id]?.label
+    @JvmOverloads
+    fun toggleLabel(id: String, ds: FastChargeDataset = c17Dataset): String? = ds.toggles.firstOrNull { it.id == id }?.label
 
     /** Shared level of a group (null when its members are at mixed levels). */
     fun commonLevel(group: FastChargeGroup, values: Map<String, Int>): Int? =
@@ -222,16 +264,18 @@ object FastChargeEditor {
      * Select one control's absolute level relative to the loaded image's baseline: explicit 0 is
      * kept only when the baseline is non-zero, otherwise the key is removed as "same as baseline".
      */
-    fun withControlLevel(config: FastChargeConfig, baseline: FastChargeConfig, id: String, level: Int): FastChargeConfig {
-        require(isValidControlLevel(id, level)) { "未知快充参数或档位越界：$id=$level" }
+    @JvmOverloads
+    fun withControlLevel(config: FastChargeConfig, baseline: FastChargeConfig, id: String, level: Int, ds: FastChargeDataset = c17Dataset): FastChargeConfig {
+        require(isValidControlLevel(id, level, ds)) { "未知快充参数或档位越界：$id=$level" }
         val next = config.values.toMutableMap()
         if (level == 0 && (baseline.values[id] ?: 0) == 0) next.remove(id) else next[id] = level
         return config.copy(values = next)
     }
 
     /** One group level sets every control in that purpose group to the same absolute level. */
-    fun withGroupLevel(config: FastChargeConfig, baseline: FastChargeConfig, groupId: String, level: Int): FastChargeConfig {
-        val group = groups.firstOrNull { it.id == groupId } ?: throw IllegalArgumentException("未知快充分组：$groupId")
+    @JvmOverloads
+    fun withGroupLevel(config: FastChargeConfig, baseline: FastChargeConfig, groupId: String, level: Int, ds: FastChargeDataset = c17Dataset): FastChargeConfig {
+        val group = ds.groups.firstOrNull { it.id == groupId } ?: throw IllegalArgumentException("未知快充分组：$groupId")
         require(level in 0..MAX_LEVEL) { "档位越界：$level" }
         val next = config.values.toMutableMap()
         for (id in group.controlIds) {
@@ -282,10 +326,11 @@ object FastChargeEditor {
 
     private fun b64(s: String): ByteArray = targetCache.getOrPut(s) { Base64.getDecoder().decode(s) }
 
-    fun isLayoutSupported(blob: FdtBlob): Boolean = isLayoutSupported(FragIndex(blob.root))
+    @JvmOverloads
+    fun isLayoutSupported(blob: FdtBlob, ds: FastChargeDataset = c17Dataset): Boolean = isLayoutSupported(fragIndex(blob.root), ds)
 
-    private fun isLayoutSupported(index: FragIndex): Boolean =
-        propEdits.any { findNodeForEdit(index, it.frag to it.label, it.path, it.name) != null }
+    private fun isLayoutSupported(index: FragIndex, ds: FastChargeDataset): Boolean =
+        ds.propEdits.any { findNodeForEdit(index, it.frag to it.label, it.path, it.name) != null }
 
     fun friendlyProperty(name: String): String =
         PROP_LABELS[name] ?: name.replace("oplus_spec,", "").replace("oplus,", "").replace("deep_spec, ", "")
@@ -393,10 +438,11 @@ object FastChargeEditor {
      * wrote; the anchor tier is only a fallback for foreign images between generated levels.
      * On the stock image every control reads 0; a fully applied product endpoint reads 3.
      */
-    fun currentLevel(blob: FdtBlob, spec: ReplicaControl): Int = currentLevel(FragIndex(blob.root), spec)
+    @JvmOverloads
+    fun currentLevel(blob: FdtBlob, spec: ReplicaControl, ds: FastChargeDataset = c17Dataset): Int = currentLevel(fragIndex(blob.root), spec, ds)
 
-    private fun currentLevel(index: FragIndex, spec: ReplicaControl): Int {
-        val edits = propEdits.filter { it.owner == spec.id }
+    private fun currentLevel(index: FragIndex, spec: ReplicaControl, ds: FastChargeDataset): Int {
+        val edits = ds.propEditsByOwner[spec.id].orEmpty()
         if (edits.isEmpty()) return 0
         val observed = ArrayList<Pair<FdtProperty, ReplicaPropEdit>>(edits.size)
         for (e in edits) {
@@ -425,11 +471,12 @@ object FastChargeEditor {
     }
 
     /** Non-zero levels already present in [blob]; untouched controls stay absent. */
-    fun currentValues(blob: FdtBlob): Map<String, Int> = currentValues(FragIndex(blob.root))
+    @JvmOverloads
+    fun currentValues(blob: FdtBlob, ds: FastChargeDataset = c17Dataset): Map<String, Int> = currentValues(fragIndex(blob.root), ds)
 
-    private fun currentValues(index: FragIndex): Map<String, Int> {
+    private fun currentValues(index: FragIndex, ds: FastChargeDataset): Map<String, Int> {
         val out = LinkedHashMap<String, Int>()
-        for (c in controls) { val lv = currentLevel(index, c); if (lv > 0) out[c.id] = lv }
+        for (c in ds.controls) { val lv = currentLevel(index, c, ds); if (lv > 0) out[c.id] = lv }
         return out
     }
 
@@ -457,7 +504,7 @@ object FastChargeEditor {
                 }
                 return false
             }
-            ReplicaOpType.ADD_PROP -> {
+            ReplicaOpType.ADD_PROP, ReplicaOpType.REPLACE_PROP -> {
                 for (f in frags) {
                     val ov = f.child("__overlay__") ?: continue
                     val n = resolveRel(ov, o.path) ?: continue
@@ -478,17 +525,18 @@ object FastChargeEditor {
         return false
     }
 
-    private fun toggleApplied(index: FragIndex, toggleId: String): Boolean {
-        val ops = structOps.filter { it.owner == toggleId }
+    private fun toggleApplied(index: FragIndex, toggleId: String, ds: FastChargeDataset): Boolean {
+        val ops = ds.structOpsByOwner[toggleId].orEmpty()
         return ops.isNotEmpty() && ops.all { opApplied(index, it) }
     }
 
     /** Snapshot of what the loaded image already contains → the modify page starts at its own state. */
-    fun detectConfig(blob: FdtBlob): FastChargeConfig {
-        val index = FragIndex(blob.root)
-        if (!isLayoutSupported(index)) return FastChargeConfig()
-        val values = currentValues(index)
-        val toggles = toggles.mapNotNull { t -> if (toggleApplied(index, t.id)) t.id to true else null }.toMap()
+    @JvmOverloads
+    fun detectConfig(blob: FdtBlob, ds: FastChargeDataset = c17Dataset): FastChargeConfig {
+        val index = fragIndex(blob.root)
+        if (!isLayoutSupported(index, ds)) return FastChargeConfig()
+        val values = currentValues(index, ds)
+        val toggles = ds.toggles.mapNotNull { t -> if (toggleApplied(index, t.id, ds)) t.id to true else null }.toMap()
         return FastChargeConfig(values, toggles)
     }
 
@@ -555,16 +603,19 @@ object FastChargeEditor {
         }
     }
 
-    /** Apply config to [blob]; validation of all active controls happens before first mutation. */
-    fun apply(blob: FdtBlob, config: FastChargeConfig, changes: MutableList<Change>): Int {
-        val index = FragIndex(blob.root)
+    /** Apply config to [blob] using [ds]; validation of all active controls happens before first mutation. */
+    @JvmOverloads
+    fun apply(blob: FdtBlob, config: FastChargeConfig, changes: MutableList<Change>, ds: FastChargeDataset = c17Dataset): Int {
+        val index = fragIndex(blob.root)
+        val controlById = ds.controls.associateBy { it.id }
+        val toggleById = ds.toggles.associateBy { it.id }
         val ratios = HashMap<String, Double>()
         for ((id, level) in config.values) {
-            if (!isValidControlLevel(id, level)) throw IllegalArgumentException("未知快充参数或档位越界：$id=$level")
+            if (!isValidControlLevel(id, level, ds)) throw IllegalArgumentException("未知快充参数或档位越界：$id=$level")
             ratios[id] = level.toDouble() / MAX_LEVEL
         }
-        for ((id, on) in config.toggles) if (on && !isValidToggle(id)) throw IllegalArgumentException("未知配套开关：$id")
-        for (id in config.restoreToggles) if (!isValidToggle(id)) throw IllegalArgumentException("未知配套开关：$id")
+        for ((id, on) in config.toggles) if (on && !isValidToggle(id, ds)) throw IllegalArgumentException("未知配套开关：$id")
+        for (id in config.restoreToggles) if (!isValidToggle(id, ds)) throw IllegalArgumentException("未知配套开关：$id")
 
         var changedCount = 0
         val moduleName = "快充"
@@ -572,37 +623,47 @@ object FastChargeEditor {
         val previousLevels = HashMap<String, Int>()
         // Group prop edits by owner so each active slider computed once.
         val byOwner = LinkedHashMap<String, MutableList<ReplicaPropEdit>>()
-        for (e in propEdits) if (config.values.containsKey(e.owner)) byOwner.getOrPut(e.owner) { ArrayList() }.add(e)
+        for (e in ds.propEdits) if (config.values.containsKey(e.owner)) byOwner.getOrPut(e.owner) { ArrayList() }.add(e)
+
+        // Pre-pass: resolve every target and pre-compute every next value + shape BEFORE mutating.
+        val plannedWrites = ArrayList<Triple<String, FdtProperty, ByteArray>>()
         for ((owner, list) in byOwner) {
             val r = ratios[owner] ?: continue
-            previousLevels[owner] = currentLevel(index, controlById.getValue(owner))
+            val spec = controlById.getValue(owner)
+            previousLevels[owner] = currentLevel(index, spec, ds)
             for (e in list) {
                 val (_, node) = findFragWithNode(index, e.frag, e.label, e.path, e.name)
                     ?: throw IllegalArgumentException("镜像中找不到目标字段：${e.path} ${e.name}")
                 val p = node.prop(e.name)!!
                 val base = b64(e.baseB64)
                 val target = b64(e.targetB64)
-                // Levels are absolute: 0 = original c17 value, 3 = product endpoint. Reading the
-                // baseline from generated data (not the current blob) lets an imported endpoint
-                // image be turned down to any lower level again.
+                // Never write into an array shape that matches neither this profile's factory nor
+                // its product endpoint (cross-version guard against foreign tables).
+                if (p.value.size != base.size && p.value.size != target.size) {
+                    throw IllegalArgumentException(
+                        "属性数组长度与当前版本 Profile 不匹配，已拒绝写入：${e.name}（当前 ${p.value.size}B，本版本原厂/端点为 ${base.size}/${target.size}B）",
+                    )
+                }
                 val next = interpolateBytes(base, target, r, e.stride)
                 checkArrayShape(e.name, next)
-                if (!p.value.contentEquals(next)) {
-                    p.value = next
-                    detailCounts[owner] = (detailCounts[owner] ?: 0) + 1
-                    changedCount++
-                }
+                if (!p.value.contentEquals(next)) plannedWrites.add(Triple(owner, p, next))
             }
+        }
+        for ((owner, prop, next) in plannedWrites) {
+            prop.value = next
+            detailCounts[owner] = (detailCounts[owner] ?: 0) + 1
+            changedCount++
         }
 
         val activeToggles = config.toggles.filterValues { it }.keys
         val restoreToggles = config.restoreToggles.toSet()
         var structuralTouched = false
         if (activeToggles.isNotEmpty()) {
-            val ops = structOps.filter { it.owner in activeToggles }
+            val ops = activeToggles.flatMap { ds.structOpsByOwner[it].orEmpty() }
             val typeOrder = mapOf(
                 ReplicaOpType.REMOVE_FRAGMENT to 0, ReplicaOpType.REMOVE_NODE to 1,
-                ReplicaOpType.ADD_NODE to 2, ReplicaOpType.ADD_PROP to 3, ReplicaOpType.REMOVE_PROP to 4,
+                ReplicaOpType.ADD_NODE to 2, ReplicaOpType.ADD_PROP to 3, ReplicaOpType.REPLACE_PROP to 3,
+                ReplicaOpType.REMOVE_PROP to 4,
             )
             val sorted = ops.sortedWith(compareBy<ReplicaStructOp> { typeOrder[it.type] ?: 9 }.thenBy { if (it.type == ReplicaOpType.ADD_NODE) it.path.count { c -> c == '/' } else -it.path.length })
             for (o in sorted) {
@@ -632,6 +693,13 @@ object FastChargeEditor {
                         // An existing property is never overwritten: re-applying the endpoint is a no-op.
                         if (existing == null) { n.props.add(FdtProperty(o.name, value.copyOf())); mutated = true }
                     }
+                    ReplicaOpType.REPLACE_PROP -> {
+                        val (_, n) = findFragWithNode(index, o.frag, o.label, o.path, o.name)
+                            ?: throw IllegalArgumentException("替换属性目标不存在：${o.path} ${o.name}")
+                        val p = n.prop(o.name)!!
+                        val value = b64(o.valueB64)
+                        if (!p.value.contentEquals(value)) { p.value = value.copyOf(); mutated = true }
+                    }
                     ReplicaOpType.REMOVE_PROP -> {
                         val fow = findFragWithNode(index, o.frag, o.label, o.path, null)
                         if (fow != null) mutated = fow.second.props.removeAll { it.name == o.name }
@@ -642,7 +710,7 @@ object FastChargeEditor {
             structuralTouched = true
         }
         if (restoreToggles.isNotEmpty()) {
-            restoreStructure(blob.root, restoreToggles, detailCounts)
+            restoreStructure(blob.root, restoreToggles, detailCounts, ds)
             structuralTouched = true
         }
         if (structuralTouched) {
@@ -754,9 +822,9 @@ object FastChargeEditor {
      * captured factory node/property bytes at their original positions; pruned fixups/symbols/
      * local_fixups are re-inserted. Idempotent: a second call mutates nothing.
      */
-    private fun restoreStructure(root: FdtNode, restoreToggles: Set<String>, detailCounts: MutableMap<String, Int>) {
+    private fun restoreStructure(root: FdtNode, restoreToggles: Set<String>, detailCounts: MutableMap<String, Int>, ds: FastChargeDataset) {
         for (owner in restoreToggles) {
-            val ops = structOps.filter { it.owner == owner }
+            val ops = ds.structOps.filter { it.owner == owner }
             var count = 0
             // 1) Undo ADD_* (remove the node/property the ON state had added).
             for (o in ops) when (o.type) {
@@ -768,6 +836,13 @@ object FastChargeEditor {
                     val par = locateOverlayParent(root, o.path, o.name) ?: continue
                     val victim = par.children.firstOrNull { it.name == o.name }
                     if (victim != null) { par.children.remove(victim); count++ }
+                }
+                ReplicaOpType.REPLACE_PROP -> {
+                    val r = o.restore ?: continue
+                    val bytes = r.propB64?.let { b64(it) } ?: continue
+                    val n = locateNodeForProp(root, o.path, o.name) ?: continue
+                    val p = n.prop(o.name) ?: continue
+                    if (!p.value.contentEquals(bytes)) { p.value = bytes.copyOf(); count++ }
                 }
                 else -> {}
             }

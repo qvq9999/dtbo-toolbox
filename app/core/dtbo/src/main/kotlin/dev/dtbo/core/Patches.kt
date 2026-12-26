@@ -42,21 +42,24 @@ object HmbirdPatcher {
 
     private fun candidates(blob: FdtBlob): List<Pair<String, FdtNode>> {
         val soc = socTargets(blob.root)
-        val out = ArrayList<Pair<String, FdtNode>>()
+        val legacyOut = ArrayList<Pair<String, FdtNode>>()
+        val newOut = ArrayList<Pair<String, FdtNode>>()
         // Without a resolved `soc` fixup there is no evidence that a role-anchor fragment targets
         // &soc. Refuse instead of guessing from a node name; a wrong target would be a silent
         // firmware modification. Images that need this path must retain __fixups__:soc.
-        if (soc.isEmpty()) return out
+        if (soc.isEmpty()) return legacyOut
         for (frag in blob.root.children) {
             if (!frag.name.startsWith("fragment@")) continue
             val overlay = frag.child("__overlay__") ?: continue
-            val names = overlay.children.map { it.name }.toSet()
-            val byRole = names.any { it in LEGACY_ANCHORS } || names.any { it in NEW_ANCHORS }
-            if (!byRole) continue
             if (frag.name !in soc) continue
-            out.add(frag.name to overlay)
+            val names = overlay.children.map { it.name }.toSet()
+            if (names.any { it in LEGACY_ANCHORS }) legacyOut.add(frag.name to overlay)
+            else if (names.any { it in NEW_ANCHORS }) newOut.add(frag.name to overlay)
         }
-        return out
+        // Match the factory third-party convention: insert once in the legacy reboot_reason/PMIC
+        // fragment rather than duplicating oplus,hmbird into multiple &soc overlays. Fall back to
+        // new-style anchors only when no legacy fragment exists.
+        return if (legacyOut.isNotEmpty()) legacyOut else newOut
     }
 
     fun scan(blob: FdtBlob): HmbirdScan {
@@ -122,7 +125,11 @@ object PowerEditor {
      * inside the runtime profile node. Without a runtime battery type the legacy all-node walk is
      * kept as a fallback.
      */
-    fun setShutdownVoltage(blob: FdtBlob, targetMv: Int, changes: MutableList<Change>, batteryType: String? = null): Int {
+    @JvmOverloads
+    fun setShutdownVoltage(
+        blob: FdtBlob, targetMv: Int, changes: MutableList<Change>, batteryType: String? = null,
+        restrictUnknownBatteryToDefault: Boolean = false,
+    ): Int {
         require(targetMv in SHUTDOWN_MIN_MV..SHUTDOWN_MAX_MV) {
             "关机阈值越界：$targetMv mV（允许 $SHUTDOWN_MIN_MV..$SHUTDOWN_MAX_MV mV）"
         }
@@ -135,6 +142,11 @@ object PowerEditor {
                 val isShutdown = p.name in SHUTDOWN_PROPS
                 val isDeep = p.name in DEEP_DISCHARGE_UV_PROPS
                 if (!isShutdown && !isDeep) continue
+                if (runtime == null && restrictUnknownBatteryToDefault) {
+                    // Without runtime battery type, avoid touching battery-profile deep_uv or sibling
+                    // profile charger nodes; limit to default charger nodes (non silicon_p_*).
+                    if (isDeep || node.name.startsWith("silicon_p_")) continue
+                }
                 if (runtime != null) {
                     if (isDeep && !isRuntimeProfile) continue
                     if (isShutdown && isOtherProfile) continue
