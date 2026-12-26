@@ -169,6 +169,7 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
         if (state.storagePermissionRequest > 0) storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
     }
     LaunchedEffect(Unit) { state.initialize(initialUri) }
+    LaunchedEffect(tab) { if (tab == 2) state.refreshCloudStatus() }
     val light = remember { lightColorScheme(primary = BrandTeal, onPrimary = Color.White) }
     val dark = remember { darkColorScheme(primary = BrandTealLight, onPrimary = Color(0xFF003731)) }
     val controller = remember { ThemeController(ColorSchemeMode.System, lightColors = light, darkColors = dark) }
@@ -182,7 +183,7 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
     val subtitle = when (tab) {
         0 -> state.status
         1 -> if (state.image == null) "尚未载入镜像" else "条目 #${state.selectedEntry} · 待写入 ${state.changes.size} 项"
-        2 -> "com.oplus.cosa · 项目号 ${state.fakePrjname}"
+        2 -> "com.oplus.cosa · 项目号 ${state.cloudSelectedPrjname}"
         3 -> "当前槽 ${state.currentSlotLetter.uppercase()} · 刷写与备份"
         else -> "保存位置 · 刷入 · 关于"
     }
@@ -913,62 +914,166 @@ private fun ModifyPage(state: AppState) {
 
 // ---- Cloud ----------------------------------------------------------------------------------
 
-private data class PrjPreset(val code: String, val name: String, val note: String)
+private val CloudGood = Color(0xFF6EE7B7)
+private val CloudWarn = Color(0xFFFBBF24)
 
-private val PRESETS = listOf(
-    PrjPreset("24831", "一加 15", "国行"),
-    PrjPreset("24821", "一加 13T", "国行"),
-    PrjPreset("24851", "一加 Ace 6", "性能"),
-    PrjPreset("24875", "一加 13s", "海外"),
-)
+@Composable
+private fun CloudPresetChip(preset: CloudModelInfo, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val cs = COUITheme.colorScheme
+    Column(
+        modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) cs.primary.copy(alpha = if (cs.isDark) 0.22f else 0.10f) else cs.cardBackground)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(preset.name, style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary, modifier = Modifier.weight(1f), maxLines = 1)
+            if (selected) Icon(COUIIcons.Ok, contentDescription = "已选", tint = cs.primary, modifier = Modifier.size(16.dp))
+        }
+        Text("${preset.code} · ${preset.note}", style = COUITheme.textStyles.bodyXS, color = if (selected) cs.primary else cs.labelSecondary, maxLines = 1)
+    }
+}
+
+private fun cloudTargetStateNote(state: String): String? = when (state) {
+    "RELOADING" -> "热重载中"
+    "FAILED" -> "上次热重载失败"
+    else -> null
+}
 
 @Composable
 private fun CloudPage(state: AppState) {
     val cs = COUITheme.colorScheme
+    val service = state.cloudService
+    val probe = state.cloudProbe
+    val targets: List<CloudTargetInfo>? = service?.runningTargets?.let { service.cloudTargets }
+    val summary = summarizeCloud(probe, targets)
+    val hook = probe?.hookStatus ?: CloudHookStatus.UNKNOWN
+    val cacheCode = probe?.cacheCode
+    val hookCode = probe?.activeHookCode
+    val frameworkActive = targets?.isNotEmpty() == true
+    val hookLoaded = if (targets != null) frameworkActive else hook == CloudHookStatus.ACTIVE
+
+    val lsposedLine = when {
+        service != null -> buildString {
+            append(service.frameworkName.ifBlank { "LSPosed" })
+            if (service.frameworkVersion.isNotBlank()) append(' ').append(service.frameworkVersion)
+            append(" · API ").append(service.apiVersion)
+            append(" · 作用域").append(if (service.hasCloudScope) "已勾选" else "未勾选")
+        }
+        !state.cloudServiceChecked -> "LSPosed 检测中…"
+        else -> "LSPosed 未连接"
+    }
+    val hookLine = when {
+        hook == CloudHookStatus.FAILED -> "Hook 加载失败" + (probe?.heartbeat?.error?.let { "：$it" } ?: "")
+        targets != null && targets.isNotEmpty() -> {
+            val notes = targets.mapNotNull { cloudTargetStateNote(it.state) }.distinct()
+            "Hook 已加载 · PID ${targets.joinToString(" / ") { it.pid.toString() }}" +
+                if (notes.isEmpty()) "" else " · ${notes.joinToString(" / ")}"
+        }
+        targets != null -> if (probe != null && probe.processes.isNotEmpty()) "Hook 未加载（云控进程运行中）" else "Hook 未加载"
+        hook == CloudHookStatus.ACTIVE -> "Hook 已加载 · ${probe?.heartbeat?.hookCount ?: 0} 个方法"
+        hook == CloudHookStatus.NOT_RUNNING -> "Hook 曾加载 · 云控进程未运行"
+        hook == CloudHookStatus.NOT_LOADED ->
+            if (probe != null && probe.processes.isNotEmpty()) "Hook 未加载（云控进程运行中）" else "Hook 未加载（本次开机）"
+        else -> probe?.error ?: if (state.cloudStatusBusy) "Hook 检测中…" else "Hook 无法检测"
+    }
+    val hint: String? = when {
+        probe != null && !probe.rootAvailable -> "未取得 root：无法读取云控缓存、Hook 心跳与云控进程信息。"
+        !state.cloudServiceChecked -> null
+        service == null ->
+            if (probe?.lspdInstalled == false)
+                "未检测到 LSPosed（/data/adb/lspd）；请在 LSPosed 中启用本模块并勾选 com.oplus.cosa 作用域。"
+            else "LSPosed 未连接：请在 LSPosed 中启用本模块并勾选 com.oplus.cosa 作用域。"
+        !service.hasCloudScope -> "LSPosed 已连接，但未勾选 com.oplus.cosa 作用域；勾选后重启云控应用。"
+        probe == null -> null
+        probe.error != null -> probe.error
+        hook == CloudHookStatus.FAILED -> "Hook 加载失败：查看 LSPosed 日志确认具体异常，重启云控应用后可重试。"
+        !hookLoaded ->
+            if (probe.processes.isNotEmpty()) "云控进程正在运行但 Hook 未加载：点下方「一键应用并重置云控」会自动停止云控应用并重写配置。"
+            else "作用域已勾选；打开云控应用后 Hook 会自动加载。"
+        targets?.any { it.state == "FAILED" } == true -> "云控进程上次热重载失败；重启云控应用后生效。"
+        cacheCode != null && hookCode != null && cacheCode != hookCode -> "云控缓存与 Hook 返回值不一致；点下方按钮重置后同步。"
+        else -> null
+    }
+
     Spacer(Modifier.height(6.dp))
     Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Brush.linearGradient(listOf(CloudStart, CloudMid, CloudEnd)))) {
         Box(Modifier.align(Alignment.TopEnd).offset(x = 52.dp, y = (-54).dp).size(154.dp).background(Color.White.copy(alpha = 0.07f), CircleShape))
         Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.size(32.dp).background(Color.White.copy(alpha = 0.16f), CircleShape), contentAlignment = Alignment.Center) {
                         Icon(COUIIcons.CloudFill, null, tint = Color.White, modifier = Modifier.size(17.dp))
                     }
                     Spacer(Modifier.width(8.dp))
-                    Text("云控机型伪装", style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = Color.White)
+                    Text("云控机型伪装", style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = Color.White, maxLines = 1)
                 }
-                HeroPill("LSPosed")
+                Spacer(Modifier.width(6.dp))
+                HeroPill(
+                    when {
+                        service != null && service.hasCloudScope -> "LSPosed 已连接"
+                        service != null -> "LSPosed 未生效"
+                        !state.cloudServiceChecked -> "LSPosed 检测中"
+                        else -> "LSPosed 未连接"
+                    },
+                    dot = when {
+                        service != null && service.hasCloudScope -> CloudGood
+                        service != null -> CloudWarn
+                        else -> Color.White.copy(alpha = 0.55f)
+                    },
+                )
             }
             Spacer(Modifier.height(12.dp))
-            Text("当前机型代码", style = COUITheme.textStyles.bodyS, color = Color.White.copy(alpha = 0.72f))
-            Text(state.fakePrjname, style = COUITheme.textStyles.headlineL, color = Color.White)
+            Text("云控当前机型", style = COUITheme.textStyles.bodyS, color = Color.White.copy(alpha = 0.72f))
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(summary.code ?: "未检测到", style = COUITheme.textStyles.headlineL, color = Color.White)
+                if (summary.code != null) {
+                    val preset = CloudModels.preset(summary.code)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        preset?.let { "${it.name} · ${it.note}" } ?: "非预设代码",
+                        style = COUITheme.textStyles.bodyS, color = Color.White.copy(alpha = 0.82f),
+                        modifier = Modifier.padding(bottom = 5.dp),
+                    )
+                }
+            }
+            Text(summary.detail, style = COUITheme.textStyles.bodyXS, color = Color.White.copy(alpha = 0.82f), modifier = Modifier.padding(top = 3.dp))
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                HeroPill("真实 ${state.device.prjname}")
-                HeroPill("com.oplus.cosa")
+            Text(lsposedLine, style = COUITheme.textStyles.bodyXS, color = Color.White.copy(alpha = 0.86f))
+            Text(hookLine, style = COUITheme.textStyles.bodyXS, color = Color.White.copy(alpha = 0.86f), modifier = Modifier.padding(top = 2.dp))
+            if (hint != null) {
+                Text(hint, style = COUITheme.textStyles.bodyXS, color = Color(0xFFFDE68A), modifier = Modifier.padding(top = 4.dp))
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    HeroPill("真实 ${state.device.prjname}")
+                    HeroPill("com.oplus.cosa")
+                }
+                Text(
+                    if (state.cloudStatusBusy) "检测中…" else "刷新",
+                    style = COUITheme.textStyles.bodyXS,
+                    color = if (state.cloudStatusBusy) Color.White.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.9f),
+                    modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = !state.cloudStatusBusy) { state.refreshCloudStatus(force = true) }
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                )
             }
         }
     }
 
-    SectionHeader("伪装机型", "点选即保存")
+    SectionHeader("伪装机型", "选中后应用")
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        PRESETS.chunked(2).forEach { rowPresets ->
+        CloudModels.presets.chunked(2).forEach { rowPresets ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 rowPresets.forEach { preset ->
-                    val selected = state.fakePrjname == preset.code
-                    Card(
-                        onClick = { state.saveFakePrjname(preset.code) }, modifier = Modifier.weight(1f), cornerRadius = 16.dp,
-                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
-                        colors = CardDefaults.defaultColors(color = if (selected) cs.primary.copy(alpha = if (cs.isDark) 0.22f else 0.10f) else cs.cardBackground),
-                    ) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(preset.name, style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary)
-                                Text("${preset.code} · ${preset.note}", style = COUITheme.textStyles.bodyXS, color = if (selected) cs.primary else cs.labelSecondary)
-                            }
-                            if (selected) Icon(COUIIcons.Ok, contentDescription = "已选", tint = cs.primary, modifier = Modifier.size(18.dp))
-                        }
-                    }
+                    CloudPresetChip(
+                        preset = preset,
+                        selected = state.cloudSelectedPrjname == preset.code,
+                        modifier = Modifier.weight(1f),
+                        onClick = { state.selectFakePrjname(preset.code) },
+                    )
                 }
             }
         }
@@ -977,11 +1082,14 @@ private fun CloudPage(state: AppState) {
     Spacer(Modifier.height(12.dp))
     ActionButton(
         text = "一键应用并重置云控",
-        modifier = Modifier.fillMaxWidth(), enabled = !state.busy && CloudCode.isValid(state.fakePrjname),
+        modifier = Modifier.fillMaxWidth(), enabled = !state.busy && CloudCode.isValid(state.cloudSelectedPrjname),
         style = "primary", onClick = { state.applyCloudReset() },
     )
-    Text("清空 com.oplus.cosa 数据 → 写入机型代码 ${state.fakePrjname} → 需要时重启云控", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
-    state.cloudMessage?.let { Text(it, style = COUITheme.textStyles.bodyS, color = cs.primary, modifier = Modifier.padding(top = 6.dp)) }
+    Text("写入 LSPosed 配置 → 清空 com.oplus.cosa 数据并写入机型代码 ${state.cloudSelectedPrjname} → 打开云控应用后生效", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+    state.cloudMessage?.let {
+        val err = it.contains("失败") || it.contains("未连接") || it.contains("未写入") || it.contains("不可用") || it.contains("未安装")
+        Text(it, style = COUITheme.textStyles.bodyS, color = if (err) cs.error else cs.primary, modifier = Modifier.padding(top = 6.dp))
+    }
 }
 
 // ---- Flash ----------------------------------------------------------------------------------

@@ -12,6 +12,16 @@ object Changelog {
 
     val history: List<ReleaseNotes> = listOf(
         ReleaseNotes(
+            version = "0.5.1",
+            code = 6,
+            date = "2026-12-26",
+            features = listOf(
+                "云控页显示真实 LSPosed 连接状态：框架 / API、模块启用、com.oplus.cosa 作用域与 Hook 是否加载",
+                "云控页显示当前实际使用的云控机型代码，并修正预设写入位置，非默认项目号也能真正生效",
+            ),
+            optimizations = emptyList(),
+        ),
+        ReleaseNotes(
             version = "0.5.0",
             code = 5,
             date = "2026-12-26",

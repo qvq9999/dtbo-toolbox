@@ -23,8 +23,8 @@ android {
         applicationId = "dev.dtbo.toolbox"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.5.0"
+        versionCode = 6
+        versionName = "0.5.1"
     }
 
     buildFeatures {
@@ -75,6 +75,11 @@ dependencies {
     implementation("io.github.kyant0:backdrop:2.0.2")
     implementation("io.github.kyant0:shapes:1.2.1")
     // Provided by LSPosed at runtime inside the hooked process; never needed by the UI process.
-    compileOnly("io.github.libxposed:api:101.0.0")
+    // API 102: service.runningTargets() tells us which processes are really hooked (guarded by
+    // service.apiVersion >= 102); minApiVersion stays 101 so API-101 frameworks still load us.
+    compileOnly("io.github.libxposed:api:102.0.0")
+    // Framework <-> module-app service (binder delivered through XposedProvider): real connection
+    // status, module scope, running hook targets and the writable remote preferences the hook reads.
+    implementation("io.github.libxposed:service:102.0.0")
     testImplementation("junit:junit:4.13.2")
 }

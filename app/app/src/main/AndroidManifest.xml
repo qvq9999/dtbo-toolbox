@@ -6,6 +6,11 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <!-- Android 11+ package visibility: the cloud page reads com.oplus.cosa's data dir,
+         app info and running state (PackageManager.getApplicationInfo would otherwise fail). -->
+    <queries>
+        <package android:name="com.oplus.cosa" />
+    </queries>
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

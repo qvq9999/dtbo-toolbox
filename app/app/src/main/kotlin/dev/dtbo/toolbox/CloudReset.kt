@@ -12,8 +12,16 @@ import android.util.Base64
 object CloudReset {
     data class Result(val ok: Boolean, val message: String)
 
-    private const val PKG = "com.oplus.cosa"
-    private const val PREF_FILE = "prop_and_oplus_feature_sp.xml"
+    private const val PKG = CloudControl.TARGET_PACKAGE
+    private const val PREF_FILE = CloudControl.CACHE_PREF_FILE
+
+    /** Project code currently stored in the cloud feature cache, or null when absent. */
+    fun readCode(xml: String?): String? {
+        if (xml.isNullOrBlank()) return null
+        val m = Regex("<string name=\"ro\\.boot\\.prjname\">([^<]*)</string>").find(xml) ?: return null
+        return m.groupValues[1].trim().takeIf { it.isNotEmpty() }
+    }
+
     fun buildXml(original: String?, code: String): String {
         val entry = "    <string name=\"ro.boot.prjname\">$code</string>"
         val src = original?.takeIf { it.contains("<map") }
@@ -36,16 +44,8 @@ object CloudReset {
         // Different root managers expose different mount namespaces. Probe the canonical CE/DE
         // paths (including the mirror paths used by newer Android releases) in the SAME root shell
         // that will later wipe the directory, instead of trusting app-side PackageManager paths.
-        val ceCandidates = LinkedHashSet<String>().apply {
-            appInfo.dataDir?.takeIf { it.isNotBlank() }?.let { add(it) }
-            add("/data/user/$userId/$PKG")
-            add("/data/data/$PKG")
-            add("/data_mirror/data_ce/default/$userId/$PKG")
-        }
-        val deCandidates = listOf(
-            "/data/user_de/$userId/$PKG",
-            "/data_mirror/data_de/default/$userId/$PKG",
-        )
+        val ceCandidates = CloudPaths.ceCandidates(appInfo.dataDir, userId)
+        val deCandidates = CloudPaths.deCandidates(userId)
         val probeScript = (ceCandidates + deCandidates).joinToString("\n") { p ->
             "if [ -d '$p' ]; then echo 'DIR|$p|'$(/system/bin/stat -c '%u:%g' '$p' 2>&1); " +
                 "elif [ -e '$p' ] || [ -L '$p' ]; then echo 'OTHER|$p|'$(/system/bin/stat -c '%F|%u:%g' '$p' 2>&1); " +
@@ -82,9 +82,14 @@ object CloudReset {
         val write = Engine.suGlobal(writeCmd, 60)
         if (!write.ok) return Result(false, "写入机型失败：${write.text.takeLast(160)}")
         val readBack = Engine.suGlobal("cat '$pref'", 30).text
+        // Keep the cloud app stopped after writing the new cache; the user should not have to stop it
+        // manually before reopening it.
+        val stopAgain = Engine.suGlobal("am force-stop --user $userId $PKG", 30)
         val ok = readBack.contains("<string name=\"ro.boot.prjname\">$code</string>")
         val ownerNote = if (statOk) "" else "；所有权探测失败，已按包 UID ${appInfo.uid} 恢复"
-        return if (ok) Result(true, "已清空云控数据并写入机型 $code（ro.boot.prjname），重启云控后生效$ownerNote")
+        val stopNote = if (stopAgain.ok) "，已停止云控应用，重新打开后生效"
+        else "；停止云控应用失败：${(stopAgain.err.ifEmpty { stopAgain.text }).take(120)}"
+        return if (ok) Result(true, "已清空云控数据并写入机型 $code（ro.boot.prjname）$stopNote$ownerNote")
         else Result(false, "回读校验失败：未找到写入的项目号 $code（目录 $dataDir）")
     }
 }

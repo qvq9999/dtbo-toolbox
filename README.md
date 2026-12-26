@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff?style=flat-square" alt="Kotlin Compose" />
   <img src="https://img.shields.io/badge/UI-COUI-0e9f8a?style=flat-square" alt="COUI" />
   <img src="https://img.shields.io/badge/Nav-Liquid%20Glass-38bdf8?style=flat-square" alt="Liquid Glass" />
-  <img src="https://img.shields.io/badge/Version-0.5.0%20Test-10b981?style=flat-square" alt="Version 0.5.0" />
+  <img src="https://img.shields.io/badge/Version-0.5.1%20Test-10b981?style=flat-square" alt="Version 0.5.1" />
   <img src="https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square" alt="License Apache 2.0" />
 </p>
 
@@ -110,9 +110,11 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 - **底包识别与版本对应调整项（本地更新，未发布）**：导入镜像时按结构特征识别底包代次（`c17` 或 `c16`，不靠第三方 `model` 后缀判版本），自动匹配对应版本的原厂↔成品快充数据集、专属结构开关与还原配方；版本特征不明时默认锁定快充档位，可在「自动识别目标」卡片手动指定标尺或切换条目；同项目 hw 变体语义等价时默认开启同步改写其它条目（不等价时自动关闭，也可手动关闭）。快充卡片区分「镜像当前状态」与「本次相对镜像改了几项」，「撤销本次快充改动」回到导入原稿，「还原官方原厂快充」需二次确认。跨系统版本 DTBO 仍须与 boot/vendor 配套使用，不要把 16 系统的 DTBO 直接混刷到 C17 系统上。
 
 ### 云控页
-- 提供 `24831`（一加 15）、`24821`（一加 13T）、`24851`（一加 Ace 6）、`24875`（一加 13s）四个机型项目号预设。
-- 内置基于 libxposed API 101 的模块入口，静态作用域仅 `com.oplus.cosa`，只拦截返回 String 的 `SystemProperties.get/native_get*` 读取 `ro.boot.prjname` 的结果。
-- 一键执行清理 `com.oplus.cosa` 数据、写入 `prop_and_oplus_feature_sp.xml` 中的机型缓存，使修改在云控进程重新启动后生效。
+- 提供 `24831`（一加 15）、`24821`（一加 13T）、`24851`（一加 Ace 6）、`24875`（一加 13s）四个机型项目号预设；点选只选中预设，点「一键应用并重置云控」后才会通过 LSPosed service 的远程偏好写入 Hook 实际读取的配置。
+- 内置基于 libxposed API 102（`minApiVersion=101`，API 101 框架仍可加载）的模块入口，静态作用域仅 `com.oplus.cosa`，只拦截返回 String 的 `SystemProperties.get/native_get*` 读取 `ro.boot.prjname` 的结果。
+- 实时显示 LSPosed 连接状态：框架版本与 API、模块是否启用、作用域是否勾选 `com.oplus.cosa`、云控进程、Hook 是否已加载（API 102 下读取框架的已 Hook 进程列表，含 PID 与状态）。
+- 显示云控当前真实使用的机型代码：分别读取云控缓存（`prop_and_oplus_feature_sp.xml`）、模块心跳中的 Hook 返回值与设备真实 `prjname`，缓存与 Hook 不一致时明确提示。
+- 一键执行会清空 `com.oplus.cosa` 数据、写入 `prop_and_oplus_feature_sp.xml` 中的机型缓存并自动停止云控应用，重新打开云控应用后生效；API 102 的 Hook 进程列表需要 LSPosed 2.1.0+。
 
 ### 刷写页
 - **只刷当前活动槽**：不支持手动选择 A/B 槽，写入目标始终来自运行时当前槽位；写入前再次读取 bootconfig 核对槽位。
@@ -124,7 +126,7 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 - **DTBO 保存位置**：默认保存到公共 `Download`，也可通过系统目录选择器指定任意可写文件夹，并持久化访问授权。
 - **刷入前保存原版镜像**：控制刷入前是否自动备份当前槽原版镜像。
 - **缓存管理**：清理解包/打包缓存、旧会话镜像副本和 AVB 临时文件，保留当前正在使用的会话镜像。
-- **关于**：紧凑展示项目、版本、适配机型、可点击的 `GitHub` / `Gitee` 短链接，底部为「更新日志」与「检查更新」两枚 COUI 按钮。更新日志仅在设置页手动打开（含 0.5.0、0.4.0、0.3.0、0.2.0 与 0.1.0 记录），启动时不再自动弹出；应用内检查更新以 Gitee 优先、GitHub 兜底，下载后校验 SHA-256（发布提供时）与 APK 签名证书，确认后由用户手动安装，不自动刷写分区。
+- **关于**：紧凑展示项目、版本、适配机型、可点击的 `GitHub` / `Gitee` 短链接，底部为「更新日志」与「检查更新」两枚 COUI 按钮。更新日志仅在设置页手动打开（含 0.5.1、0.5.0、0.4.0、0.3.0、0.2.0 与 0.1.0 记录），启动时不再自动弹出；应用内检查更新以 Gitee 优先、GitHub 兜底，下载后校验 SHA-256（发布提供时）与 APK 签名证书，确认后由用户手动安装，不自动刷写分区。
 
 - **页面过渡与弹窗动效**：底部导航与页面空白处横向滑动均使用 `HorizontalPager` 全宽横向切页（跟手滑动、各页保留独立滚动位置，滑块等控件自行消费手势不会误切页）；更新与更新日志弹窗打开/关闭带淡入缩放动画，点击空白处或按返回键不会关闭，仅通过弹窗内按钮关闭。
 
@@ -136,7 +138,7 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 | 二进制引擎 | 纯 Kotlin JVM `:core:dtbo`，DTBO v0 表 + FDT v17 解析/序列化，非目标条目逐字节保留 |
 | AVB | 随包 AArch64 `avbtool` 与 OpenSSL 运行时，`SHA256_RSA4096`、AOSP testkey 重签、`verify_image` 验签 |
 | 刷入安全链 | bootconfig 解锁/orange 校验、写入前槽位复核、按设置备份、`dd` 写入、整分区 SHA-256 回读 |
-| 云控模块 | libxposed API 101、远程偏好 `cosa_spoofer/fake_prjname`、作用域 `com.oplus.cosa` |
+| 云控模块 | libxposed API 102（minApiVersion 101）、远程偏好 `cosa_spoofer/fake_prjname`、作用域 `com.oplus.cosa` |
 
 ## 使用条件与边界
 
@@ -149,12 +151,12 @@ DTBO 工具箱是一款面向 **真我 GT7 Pro（RMX5010）** 的 Android 设备
 
 ## 下载与版本
 
-当前版本号为 **`0.5.0`（versionCode 5）**。
+当前版本号为 **`0.5.1`（versionCode 6）**。
 
 - GitHub Releases：<https://github.com/qvq9999/dtbo-toolbox/releases>
 - Gitee 镜像：<https://gitee.com/qvq9999/dtbo-toolbox/>（国内下载更快，Release 与 GitHub 保持同一 APK）
-- 本地构建输出：`dist/DTBOToolbox-0.5.0-release.apk`（发布构建后生成，未纳入 Git）
-- 当前 Release APK：27,971,140 字节，SHA-256 `0ECC13871F891804F057FCF5464B7744D67889A0CB6B1CE808284D755D8942D0`
+- 本地构建输出：`dist/DTBOToolbox-0.5.1-release.apk`（发布构建后生成，未纳入 Git）
+- 当前 Release APK：28,004,102 字节，SHA-256 `F0D3FED786DDBE461C4A2AC39D08F7BFCEE1A4AFCEA3AA34354B0C11EDDB2D24`
 - 签名证书 SHA-256（V2）：`fc5fc9ad41782b6614e64a1a49f2ebae21717647f8a05d9fb3515b286f3f71ad`（使用项目 Release 密钥签名）
 
 > 早期内部开发版曾使用过更高的 versionCode；从内部开发包覆盖安装公开版时，如系统提示降级安装，请先卸载旧开发包或备份后使用允许降级的安装方式。

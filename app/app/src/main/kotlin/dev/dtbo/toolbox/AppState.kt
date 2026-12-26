@@ -260,10 +260,36 @@ class AppState(val context: Context) {
         private set
 
     // Cloud model spoofing
-    private val cloudPrefs = context.getSharedPreferences("cosa_spoofer", Context.MODE_PRIVATE)
-    var fakePrjname by mutableStateOf(CloudCode.sanitize(cloudPrefs.getString("fake_prjname", null)))
+    private val cloudPrefs = context.getSharedPreferences(CloudControl.PREFS_GROUP, Context.MODE_PRIVATE)
+    /** The code actually written to LSPosed / the hook (truth from remote preferences). */
+    var fakePrjname by mutableStateOf(CloudCode.sanitize(cloudPrefs.getString(CloudControl.KEY_PRJ, null)))
         private set
+    /** Draft preset selected on the page; only written to LSPosed when the user taps apply. */
+    var cloudSelectedPrjname by mutableStateOf(fakePrjname)
+        private set
+    private var cloudSelectionTouched = false
     var cloudMessage by mutableStateOf<String?>(null)
+
+    // Live cloud state: the LSPosed service binder (framework/scope) + a root probe of the cloud
+    // app's cache and the module heartbeat. Only refreshed on demand, never polled.
+    var cloudService by mutableStateOf<LsposedServiceInfo?>(null)
+        private set
+    var cloudServiceChecked by mutableStateOf(false)
+        private set
+    var cloudProbe by mutableStateOf<CloudLiveProbe?>(null)
+        private set
+    var cloudStatusBusy by mutableStateOf(false)
+        private set
+    var cloudStatusAt by mutableStateOf(0L)
+        private set
+    private var cloudRefreshQueued = false
+    private val cloudServiceObserver: () -> Unit = {
+        scope.launch { if (selectedTab == 2) refreshCloudStatus(force = true) }
+    }
+
+    init {
+        LsposedBridge.addObserver(cloudServiceObserver)
+    }
 
     val activeSlot: String?
         get() = activeSlotFrom(device.slot)
@@ -378,7 +404,14 @@ class AppState(val context: Context) {
                 else if (device.rootGranted) "Root 已连接 · 当前槽 ${currentSlotLetter.uppercase()}" else "未取得 root · 可离线导入镜像"
             }
             refreshCacheStats()
+            // Do not run the root cloud probe at startup; the cloud page requests it when shown.
+            if (selectedTab == 2) refreshCloudStatus(force = true)
         }
+    }
+
+    /** Re-entering the app (e.g. back from the LSPosed manager) re-checks the cloud page when visible. */
+    fun onAppResumed() {
+        if (selectedTab == 2) refreshCloudStatus()
     }
 
     fun refreshDevice() = io {
@@ -389,6 +422,7 @@ class AppState(val context: Context) {
         if (image != null) schedulePlan()
         status = if (device.rootGranted) "Root 已连接 · 当前槽 ${currentSlotLetter.uppercase()}" else "未取得 root · 可离线导入镜像"
         log("设备 ${device.brand}/${device.model} · Android ${device.android} · 当前槽 ${currentSlotLetter.uppercase()} · prjname ${device.prjname}")
+        if (selectedTab == 2) refreshCloudStatus(force = true)
     }
 
     fun readDeviceDtbo() = io {
@@ -455,6 +489,7 @@ class AppState(val context: Context) {
 
     /** Called only when the task really finishes (Back or removal from recents), not on backgrounding. */
     fun disposeForTaskRemoval() {
+        LsposedBridge.removeObserver(cloudServiceObserver)
         clearSessionCacheNow()
         scope.cancel()
     }
@@ -1385,28 +1420,83 @@ class AppState(val context: Context) {
         }
     }
 
-    /** Persists the selected preset model code for the LSPosed remote preferences. */
-    fun saveFakePrjname(value: String) {
+    /**
+     * Refreshes the real cloud state: LSPosed service (connection / version / scope), the remote
+     * preference the hook reads, and one root probe for the cloud cache, processes and heartbeat.
+     * Not polled; callers use the page-entry throttle or force=true after an action.
+     */
+    fun refreshCloudStatus(force: Boolean = false) {
+        if (cloudStatusBusy) { cloudRefreshQueued = true; return }
+        if (!force && cloudStatusAt != 0L && System.currentTimeMillis() - cloudStatusAt < CLOUD_STATUS_TTL_MS) return
+        cloudStatusBusy = true
+        scope.launch {
+            try {
+                val info = withContext(Dispatchers.IO) { LsposedBridge.query() }
+                cloudService = info
+                cloudServiceChecked = true
+                if (info != null) {
+                    val remote = withContext(Dispatchers.IO) { LsposedBridge.readFakePrjname() }
+                    if (remote != null) {
+                        val v = CloudCode.sanitize(remote)
+                        if (v != fakePrjname) {
+                            fakePrjname = v
+                            cloudPrefs.edit().putString(CloudControl.KEY_PRJ, v).apply()
+                        }
+                    } else {
+                        // The old build wrote the module's own SharedPreferences, which is not the
+                        // store getRemotePreferences() reads in libxposed API 101. Push the saved
+                        // selection once the framework service is connected so it takes effect.
+                        withContext(Dispatchers.IO) { LsposedBridge.writeFakePrjname(fakePrjname) }
+                    }
+                }
+                if (info != null && !cloudSelectionTouched) {
+                    // Keep the draft in sync with the real applied code until the user picks something.
+                    cloudSelectedPrjname = fakePrjname
+                }
+                val probe = withContext(Dispatchers.IO) { CloudProbe.probe(context, device.rootGranted) }
+                cloudProbe = probe
+                cloudStatusAt = System.currentTimeMillis()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("云控状态检测失败：${e.message ?: e.javaClass.simpleName}", isError = true)
+            } finally {
+                cloudStatusBusy = false
+                if (cloudRefreshQueued) {
+                    cloudRefreshQueued = false
+                    refreshCloudStatus(force = true)
+                }
+            }
+        }
+    }
+
+    /** Selects a preset on the page; nothing is written until applyCloudReset() is tapped. */
+    fun selectFakePrjname(value: String) {
         val v = value.trim()
         if (!CloudCode.isValid(v)) { cloudMessage = "机型代码需为 5–6 位数字"; return }
-        fakePrjname = v
-        cloudPrefs.edit().putString("fake_prjname", v).apply()
-        cloudMessage = "已保存机型代码 $v，点击下方按钮应用到云控"
+        cloudSelectedPrjname = v
+        cloudSelectionTouched = true
+        cloudMessage = if (v == fakePrjname) "已选择机型代码 $v" else "已选择机型代码 $v，点击下方按钮应用"
     }
 
     /** One tap: persist the selected model code, clear com.oplus.cosa data, then write modified model cache. */
     fun applyCloudReset() {
         if (busy) return
-        val code = fakePrjname.trim()
+        val code = cloudSelectedPrjname.trim()
         if (!CloudCode.isValid(code)) { cloudMessage = "机型代码需为 5–6 位数字"; return }
         fakePrjname = code
-        cloudPrefs.edit().putString("fake_prjname", code).apply()
+        cloudSelectedPrjname = code
+        cloudSelectionTouched = false
+        cloudPrefs.edit().putString(CloudControl.KEY_PRJ, code).apply()
         io {
             status = "正在写入机型并重置云控…"
+            val remoteOk = withContext(Dispatchers.IO) { LsposedBridge.writeFakePrjname(code) }
             val res = withContext(Dispatchers.IO) { CloudReset.apply(context.applicationContext, code) }
-            cloudMessage = res.message
+            cloudMessage = if (res.ok && !remoteOk)
+                "${res.message}；LSPosed 未连接，Hook 配置未写入（仅写入云控缓存）" else res.message
             log("云控重置：${res.message}")
             status = "就绪"
+            refreshCloudStatus(force = true)
         }
     }
 
@@ -1432,5 +1522,6 @@ class AppState(val context: Context) {
         const val KEY_BUNDLE_SCROLL = "dtbo_session_scroll_"
         const val PAGE_COUNT = 5
         const val MAX_IMAGE_BYTES = 64L * 1024 * 1024
+        const val CLOUD_STATUS_TTL_MS = 3000L
     }
 }

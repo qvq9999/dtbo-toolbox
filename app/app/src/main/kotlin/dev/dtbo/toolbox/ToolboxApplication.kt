@@ -11,6 +11,12 @@ import android.app.Application
 class ToolboxApplication : Application() {
     private var appState: AppState? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        // Receive the LSPosed framework service binder as soon as the module is enabled.
+        LsposedBridge.install(this)
+    }
+
     fun obtainState(): AppState = appState ?: AppState(applicationContext).also { appState = it }
 
     fun discardState() {
