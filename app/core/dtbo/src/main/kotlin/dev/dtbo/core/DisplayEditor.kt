@@ -1,6 +1,7 @@
 package dev.dtbo.core
 
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Refresh-rate timing options. Only the AB849 P1 A0022 panel is whitelisted;
@@ -26,7 +27,7 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
         120 to 1_123_622_400L, 144 to 1_349_683_200L,
         165 to 1_531_200_000L, 175 to 1_600_000_000L,
     )
-    private val b64Cache = HashMap<String, ByteArray>()
+    private val b64Cache = ConcurrentHashMap<String, ByteArray>()
 
     /** Stock source timing anchors: normalize current (possibly tuned) source before cloning. */
     private val SOURCE_BASELINE = mapOf(
@@ -50,7 +51,7 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
     fun profileFor(panelName: String?): String? = WHITELIST[panelName]
 
     fun activePanel(blob: FdtBlob, panelName: String): FdtNode? =
-        blob.root.walk().map { it.second }.filter { it.name == panelName }
+        blob.root.nodes().filter { it.name == panelName }
             .maxByOrNull { it.child(TIMINGS)?.children?.size ?: 0 }
             ?.takeIf { it.child(TIMINGS) != null }
 
@@ -77,7 +78,7 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
 
     fun supportedPanels(blob: FdtBlob): List<String> {
         val found = LinkedHashSet<String>()
-        for ((_, node) in blob.root.walk()) {
+        for (node in blob.root.nodes()) {
             if (node.name in WHITELIST && node.child(TIMINGS) != null && has120(node)) found.add(node.name)
         }
         return found.toList()
@@ -102,17 +103,17 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
             }
         }
         if (!autoDiscover) return RefreshSupport(panelName, false, false, false)
-        val supported = blob.root.walk().map { it.second }.filter { it.name in WHITELIST && it.child(TIMINGS) != null && has120(it) }.map { it.name }.distinct().toList()
+        val supported = supportedPanels(blob)
         if (supported.isNotEmpty()) return RefreshSupport(
             supported.first(), true, true, true, targets = supported,
             profiles = supported.map { profileFor(it) ?: "AB849 P1 A0022" }, usedFallback = true,
         )
-        val any = blob.root.walk().map { it.second }.filter { it.child(TIMINGS) != null }.map { it.name }.distinct().toList()
+        val any = blob.root.nodes().filter { it.child(TIMINGS) != null }.map { it.name }.distinct().toList()
         if (any.isNotEmpty()) return RefreshSupport(any.first(), true, has120(activePanel(blob, any.first())!!), false, profiles = any.take(3), usedFallback = true)
         return RefreshSupport(panelName, false, false, false, usedFallback = true)
     }
 
-    private fun b64(s: String): ByteArray = b64Cache.getOrPut(s) { Base64.getDecoder().decode(s) }
+    private fun b64(s: String): ByteArray = b64Cache.computeIfAbsent(s) { Base64.getDecoder().decode(it) }
 
     private fun setProp(node: FdtNode, name: String, value: ByteArray) {
         val p = node.prop(name)
@@ -200,7 +201,7 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
             setProp(custom, "cell-index", u32Bytes(idx))
         }
         val variantNames = setOf(panel.name, panel.name + "_t0evt", panel.name + "_bigdc", panel.name + "_smalldc")
-        val targetPanels = blob.root.walk().map { it.second }
+        val targetPanels = blob.root.nodes()
             .filter { it.name in variantNames && it.child(TIMINGS) != null }.toList()
 
         val currentNames = dt.children.map { it.name }
@@ -259,7 +260,7 @@ const val PANEL_AB849_A0022 = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
         val current = dt.children
         val timingsAlready = current.size == baseline.size && current.zip(baseline).all { (a, b) -> sameTiming(a, b) }
         val variantNames = setOf(panel.name, panel.name + "_t0evt", panel.name + "_bigdc", panel.name + "_smalldc")
-        val targetPanels = blob.root.walk().map { it.second }
+        val targetPanels = blob.root.nodes()
             .filter { it.name in variantNames && it.child(TIMINGS) != null }.toList()
         // Some lineages (e.g. official 16.10.500) never shipped this property; adding it there is not
         // restoring factory data. Only restore it on profiles where stock carries it.

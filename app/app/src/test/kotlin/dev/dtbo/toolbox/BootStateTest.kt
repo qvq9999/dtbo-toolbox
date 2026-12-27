@@ -26,7 +26,12 @@ class BootStateTest {
 
     @Test
     fun bootconfigWinsOverSpoofedRootProps() {
-        val state = bootStateFrom(realDeviceBootConfig) { spoofedProps[it] ?: "-" }
+        val lookups = mutableListOf<String>()
+        val state = bootStateFrom(realDeviceBootConfig) {
+            lookups.add(it)
+            spoofedProps[it] ?: "-"
+        }
+        assertTrue(lookups.isEmpty())
         assertEquals("orange", state.verifiedBootState)
         assertEquals("unlocked", state.deviceState)
         assertEquals("bootconfig", state.source)
@@ -57,7 +62,10 @@ class BootStateTest {
             "ro.boot.verifiedbootstate" to "orange",
             "ro.boot.vbmeta.device_state" to "unlocked",
         )
-        val state = bootStateFrom("") { props[it] ?: "-" }
+        val state = bootStateFrom("") {
+            check(it != "ro.boot.flash.locked") { "Valid device state already provided by vbmeta" }
+            props[it] ?: "-"
+        }
         assertEquals("prop", state.source)
         assertTrue(state.isUnlockedOrange)
     }

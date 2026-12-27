@@ -31,8 +31,10 @@ object DtboCompatibility {
     private fun cells(p: FdtProperty?): List<Long> =
         p?.value?.takeIf { it.isNotEmpty() && it.size % 4 == 0 }?.u32s() ?: emptyList()
 
-    fun profile(image: DtboImage, index: Int): EntryProfile? = runCatching {
-        val blob = FdtBlob.parse(image.entries[index].dtBytes)
+    fun profile(image: DtboImage, index: Int): EntryProfile? = profile(image, index, null)
+
+    private fun profile(image: DtboImage, index: Int, cached: FdtBlob?): EntryProfile? = runCatching {
+        val blob = cached ?: FdtBlob.parse(image.entries[index].dtBytes, keepOriginal = false)
         val root = blob.root
         val panels = DisplayInspector.panels(blob).map { it.name }.distinct()
         val supported = DisplayEditor.supportedPanels(blob)
@@ -64,17 +66,19 @@ object DtboCompatibility {
      * For an imported image whose projects do not match this phone, prefer the bootloader index
      * only when that entry carries a verified display profile; otherwise choose the first entry
      * with a verified profile and state that this is an offline edit of the imported file.
+     * [blobs] may supply already parsed entries in image order. Missing entries are parsed on demand.
      */
     @JvmOverloads
     fun pick(
         image: DtboImage, runtimePrjname: String?, runtimeDtboIdx: String?, runtimePanel: String?,
         isRuntimePartition: Boolean = false, preferredHwIds: List<Long>? = null,
+        blobs: List<FdtBlob>? = null,
     ): EntryPick {
-        val profiles = image.entries.indices.map { profile(image, it) }
+        fun entryProfile(index: Int) = profile(image, index, blobs?.getOrNull(index))
         val valid = parseIndices(runtimeDtboIdx).firstOrNull { it in image.entries.indices }
         val runtimeProject = parseNumber(runtimePrjname)
-        val validProfile = valid?.let { profiles[it] }
         if (isRuntimePartition && valid != null) {
+            val validProfile = entryProfile(valid)
             return EntryPick(
                 valid, "本机当前槽 · ro.boot.dtbo_idx=$valid",
                 projectMatched = runtimeProject != null && runtimeProject in (validProfile?.projectIds ?: emptyList()),
@@ -83,8 +87,9 @@ object DtboCompatibility {
             )
         }
 
+        val profiles = image.entries.indices.mapNotNull { entryProfile(it) }
         val projectMatches = if (runtimeProject == null) emptyList()
-        else profiles.filterNotNull().filter { runtimeProject in it.projectIds }
+        else profiles.filter { runtimeProject in it.projectIds }
         if (projectMatches.isNotEmpty()) {
             val hwMatched: EntryProfile? = if (valid == null || projectMatches.none { it.index == valid }) {
                 preferredHwIds?.takeIf { it.isNotEmpty() }?.let { ids -> projectMatches.firstOrNull { p -> p.hwIds.any { it in ids } } }
@@ -103,7 +108,7 @@ object DtboCompatibility {
             )
         }
 
-        val panelMatches = profiles.filterNotNull().filter { runtimePanel != null && runtimePanel in it.panels }
+        val panelMatches = profiles.filter { runtimePanel != null && runtimePanel in it.panels }
         if (panelMatches.isNotEmpty()) {
             val chosen = panelMatches.firstOrNull { it.index == valid } ?: panelMatches.first()
             return EntryPick(
@@ -112,7 +117,7 @@ object DtboCompatibility {
             )
         }
 
-        val supported = profiles.filterNotNull().filter { it.supportedPanels.isNotEmpty() }
+        val supported = profiles.filter { it.supportedPanels.isNotEmpty() }
         if (supported.isNotEmpty()) {
             val chosen = supported.firstOrNull { it.index == valid } ?: supported.first()
             val labels = chosen.supportedProfiles.joinToString("/")

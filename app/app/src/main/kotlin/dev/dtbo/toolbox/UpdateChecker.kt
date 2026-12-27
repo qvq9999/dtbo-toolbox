@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import dev.dtbo.core.sha256Hex
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -13,8 +15,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Locale
 
 /**
@@ -23,6 +27,8 @@ import java.util.Locale
  * certificate before the UI offers an install.
  */
 object UpdateChecker {
+    private const val MAX_APK_BYTES = 200L * 1024 * 1024
+
     data class ReleaseInfo(
         val tag: String,
         val versionName: String,
@@ -161,66 +167,105 @@ object UpdateChecker {
         return out.toByteArray()
     }
 
-    /** Downloads and verifies SHA-256 (when published) plus APK signing certificate. */
+    /** Keep one verified APK in the FileProvider cache and export a verified copy to Download. */
     suspend fun download(
         context: Context,
         release: ReleaseInfo,
         onProgress: (Int) -> Unit,
-    ): ByteArray = withContext(Dispatchers.IO) {
+    ): File = withContext(Dispatchers.IO) {
+        val dir = File(context.cacheDir, "update").apply { mkdirs() }
+        val target = File(dir, "DTBOToolbox-${release.versionName}-release.apk")
+        val tmp = File.createTempFile("download-", ".apk", dir)
+        try {
+            val digest = downloadToFile(release, tmp, onProgress)
+            verifyApk(context, tmp, release.versionCode)
+            ensureActive()
+            if (target.exists() && !target.delete()) throw IOException("无法替换安装缓存")
+            if (!tmp.renameTo(target)) throw IOException("无法保存安装缓存")
+            try {
+                val apkName = release.apkName.ifBlank { target.name }
+                ExportStorage.saveDownload(context, apkName, target, digest)
+            } catch (t: Throwable) {
+                target.delete()
+                throw t
+            }
+            onProgress(100)
+            target
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    private suspend fun downloadToFile(release: ReleaseInfo, tmp: File, onProgress: (Int) -> Unit): String {
         val conn = open(release.apkUrl)
-        val bytes = try {
+        try {
             if (conn.responseCode != 200) throw IOException("HTTP ${conn.responseCode}")
             val total = conn.contentLengthLong
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(64 * 1024)
-            conn.inputStream.use { input ->
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (out.size() + n > 200 * 1024 * 1024) throw IOException("更新包超过 200MB 上限")
-                    out.write(buf, 0, n)
-                    if (total > 0) onProgress(((out.size().toLong() * 100) / total).toInt().coerceIn(0, 99))
+            return conn.inputStream.use { input ->
+                FileOutputStream(tmp).use { out ->
+                    streamApk(input, out, total, release.sha256, onProgress)
                 }
             }
-            out.toByteArray()
         } finally {
             conn.disconnect()
         }
-        if (bytes.size < 1024) throw IOException("更新包内容无效")
-        val actual = sha256Hex(bytes)
-        if (release.sha256 != null && !actual.equals(release.sha256, true)) {
-            throw IOException("更新包 SHA-256 校验失败")
-        }
-        verifyApk(context, bytes, release.versionCode)
-        onProgress(100)
-        bytes
     }
 
-    private fun verifyApk(context: Context, bytes: ByteArray, expectedCode: Int?) {
-        val dir = File(context.cacheDir, "update").apply { mkdirs() }
-        val tmp = File(dir, "verify.apk")
-        try {
-            FileOutputStream(tmp).use { it.write(bytes) }
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                PackageManager.GET_SIGNING_CERTIFICATES
-            } else @Suppress("DEPRECATION") {
-                PackageManager.GET_SIGNATURES
+    internal suspend fun streamApk(
+        input: InputStream,
+        output: OutputStream,
+        total: Long,
+        expectedSha256: String?,
+        onProgress: (Int) -> Unit,
+    ): String {
+        if (total > MAX_APK_BYTES) throw IOException("更新包超过 200MB 上限")
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        var received = 0L
+        var progress = 0
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val count = input.read(buffer)
+            if (count < 0) break
+            received += count
+            if (received > MAX_APK_BYTES) throw IOException("更新包超过 200MB 上限")
+            output.write(buffer, 0, count)
+            digest.update(buffer, 0, count)
+            if (total > 0) {
+                val percent = (received * 100 / total).coerceAtMost(99).toInt()
+                if (percent > progress) {
+                    progress = percent
+                    onProgress(percent)
+                }
             }
-            val pm = context.packageManager
-            val current = pm.getPackageInfo(context.packageName, flags)
-            val candidate = pm.getPackageArchiveInfo(tmp.absolutePath, flags)
-                ?: throw IOException("下载文件不是有效 APK")
-            if (candidate.packageName != context.packageName) throw IOException("APK 包名与当前应用不一致")
-            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) candidate.longVersionCode.toInt() else @Suppress("DEPRECATION") candidate.versionCode
-            val curCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) current.longVersionCode.toInt() else @Suppress("DEPRECATION") current.versionCode
-            if (code <= curCode || (expectedCode != null && code != expectedCode)) {
-                throw IOException("APK 版本号不符合升级要求")
-            }
-            if (!certHash(candidate).equals(certHash(current), true)) {
-                throw IOException("APK 签名证书与当前应用不一致")
-            }
-        } finally {
-            tmp.delete()
+        }
+        if (received < 1024) throw IOException("更新包内容无效")
+        if (total >= 0 && received != total) throw IOException("更新包长度不一致")
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (expectedSha256 != null && !actual.equals(expectedSha256, true)) {
+            throw IOException("更新包 SHA-256 校验失败")
+        }
+        return actual
+    }
+
+    private fun verifyApk(context: Context, apk: File, expectedCode: Int?) {
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else @Suppress("DEPRECATION") {
+            PackageManager.GET_SIGNATURES
+        }
+        val pm = context.packageManager
+        val current = pm.getPackageInfo(context.packageName, flags)
+        val candidate = pm.getPackageArchiveInfo(apk.absolutePath, flags)
+            ?: throw IOException("下载文件不是有效 APK")
+        if (candidate.packageName != context.packageName) throw IOException("APK 包名与当前应用不一致")
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) candidate.longVersionCode.toInt() else @Suppress("DEPRECATION") candidate.versionCode
+        val curCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) current.longVersionCode.toInt() else @Suppress("DEPRECATION") current.versionCode
+        if (code <= curCode || (expectedCode != null && code != expectedCode)) {
+            throw IOException("APK 版本号不符合升级要求")
+        }
+        if (!certHash(candidate).equals(certHash(current), true)) {
+            throw IOException("APK 签名证书与当前应用不一致")
         }
     }
 

@@ -111,8 +111,9 @@ object PowerEditor {
         }.toList()
 
     /** The loaded image's own shutdown UV threshold (default charger node) — the slider baseline. */
-    fun currentShutdownMv(blob: FdtBlob): Int? =
-        thresholds(blob).firstOrNull { it.name == "oplus_spec,vbat_uv_thr_mv" }?.value?.toInt()
+    fun currentShutdownMv(blob: FdtBlob): Int? = blob.root.nodes().firstNotNullOfOrNull { node ->
+        node.props.firstOrNull { it.name == "oplus_spec,vbat_uv_thr_mv" && it.value.size == 4 }?.value?.beU32()?.toInt()
+    }
 
     /**
      * Set the shutdown floor to [targetMv] (2800..3060 mV) in either direction: uv and

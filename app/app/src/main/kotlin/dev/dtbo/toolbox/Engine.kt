@@ -41,18 +41,20 @@ data class LoadedImage(
     val sourceName: String, val raw: ByteArray, val image: DtboImage, val avb: AvbFooter?,
     val assessment: ImageAssessment? = null,
     val blobs: List<FdtBlob> = emptyList(),
+    /** Hash of this immutable raw snapshot. Computing it here avoids repeated 24 MiB scans on UI reads. */
+    val sha256: String = sha256Hex(raw),
 ) {
-    val sha256: String get() = sha256Hex(raw)
     val fromPartition: Boolean get() = sourceName.startsWith("partition:")
     /** Cached parsed entry; avoids re-parsing the same 1.2 MB FDT across import/UI/plan paths. */
-    fun blob(index: Int): FdtBlob = blobs.getOrNull(index) ?: FdtBlob.parse(image.entries[index].dtBytes)
+    fun blob(index: Int): FdtBlob = blobs.getOrNull(index) ?: FdtBlob.parse(image.entries[index].dtBytes, keepOriginal = false)
 }
 
 data class PatchPlan(
     val entryIndex: Int, val patchedDtbo: ByteArray, val changes: List<Change>,
     val hmbird: HmbirdScan?, val notes: List<String>,
+    /** Hash of the immutable serialized plan, computed once at construction. */
+    val sha256: String = sha256Hex(patchedDtbo),
 ) {
-    val sha256: String get() = sha256Hex(patchedDtbo)
 }
 
 object Engine {
@@ -143,10 +145,34 @@ object Engine {
 
     fun prop(name: String): String = sh("getprop $name").text.trim().ifEmpty { "-" }
 
+    /** Reads a small, fixed property set with one shell process instead of one process per key. */
+    private fun props(names: List<String>): Map<String, String> {
+        if (names.isEmpty()) return emptyMap()
+        val command = names.joinToString(";") { name ->
+            "printf '%s=' '$name'; getprop '$name'"
+        }
+        val lines = sh(command, 8).text.lineSequence().toList()
+        return names.mapIndexedNotNull { i, name ->
+            lines.getOrNull(i)?.substringAfter('=', "")?.trim()?.takeIf { it.isNotEmpty() }?.let { name to it }
+        }.toMap()
+    }
+
     /** Reads authoritative androidboot.* values from bootconfig; props are only a fallback. */
     fun readBootState(): BootState {
         val text = su("cat /proc/bootconfig 2>/dev/null", 8).text
-        return bootStateFrom(text) { prop(it) }
+        val config = parseBootConfigText(text)
+        val fallbackNames = buildList {
+            if (config["androidboot.verifiedbootstate"].isNullOrBlank()) add("ro.boot.verifiedbootstate")
+            if (config["androidboot.vbmeta.device_state"].isNullOrBlank()) {
+                add("ro.boot.vbmeta.device_state")
+                add("ro.boot.flash.locked")
+            }
+            if (config["androidboot.dtbo_idx"].isNullOrBlank()) add("ro.boot.dtbo_idx")
+            if (config["androidboot.prjname"].isNullOrBlank()) add("ro.boot.prjname")
+            if (config["androidboot.slot_suffix"].isNullOrBlank()) add("ro.boot.slot_suffix")
+        }
+        val fallback = props(fallbackNames.distinct())
+        return bootStateFrom(text) { fallback[it] ?: "-" }
     }
 
     fun probe(): DeviceInfo {
@@ -154,24 +180,23 @@ object Engine {
         val boot = readBootState()
         val slot = boot.slotSuffix
         val byName = "/dev/block/by-name/dtbo$slot"
-        val hasPart = if (root) su("test -e $byName && echo yes || echo no", 8).text.contains("yes")
-        else sh("test -e $byName && echo yes || echo no", 8).text.contains("yes")
-        val cmdline = if (root) su("cat /proc/cmdline 2>/dev/null", 8).text else sh("cat /proc/cmdline 2>/dev/null", 8).text
+        // One root (or one shell) process for all remaining read-only probes instead of four.
+        val probeText = if (root) su(deviceProbeScript(byName, includeBattery = true), 10).text
+        else sh(deviceProbeScript(byName, includeBattery = false), 10).text
+        val raw = parseDeviceProbeRaw(probeText)
+        val hasPart = raw.hasPart
+        val cmdline = raw.cmdline
         val panel = Regex("(?:^|\\s)msm_drm\\.dsi_display0=([^:\\s]+)").find(cmdline)?.groupValues?.get(1)
-        val batteryText = if (root) {
-            su("printf 'BT='; cat /sys/class/oplus_chg/battery/battery_type 2>/dev/null; printf '\\nUV='; cat /sys/class/oplus_chg/battery/vbat_uv 2>/dev/null; printf '\\n'", 8).text
-        } else ""
         val pcbHw = Regex("PcbVersion-0x([0-9a-fA-F]+)").find(cmdline)?.groupValues?.get(1)?.toLongOrNull(16)
             ?.let { listOf(it) } ?: emptyList()
-        val batteryType = Regex("(?:^|\\n)BT=([^\\r\\n]*)").find(batteryText)?.groupValues?.get(1)?.trim()
-            ?.takeIf { Regex("^[A-Za-z0-9_,.+-]{1,64}$").matches(it) }
-        val runtimeVbatUv = Regex("(?:^|\\n)UV=(\\d+)").find(batteryText)?.groupValues?.get(1)?.toIntOrNull()
-            ?.takeIf { it in 2000..5000 }
+        val batteryType = raw.batteryType.takeIf { Regex("^[A-Za-z0-9_,.+-]{1,64}$").matches(it) }
+        val runtimeVbatUv = raw.vbatUv.toIntOrNull()?.takeIf { it in 2000..5000 }
+        val p = props(listOf("ro.product.brand", "ro.product.model", "ro.build.version.release", "ro.board.platform", "ro.soc.model"))
         return DeviceInfo(
-            brand = prop("ro.product.brand"), model = prop("ro.product.model"), android = prop("ro.build.version.release"),
-            slot = slot.ifEmpty { "(无)" }, prjname = boot.prjname.ifEmpty { "-" }, platform = prop("ro.board.platform"),
+            brand = p["ro.product.brand"] ?: "-", model = p["ro.product.model"] ?: "-", android = p["ro.build.version.release"] ?: "-",
+            slot = slot.ifEmpty { "(无)" }, prjname = boot.prjname.ifEmpty { "-" }, platform = p["ro.board.platform"] ?: "-",
             verifiedBootState = boot.verifiedBootState, rootGranted = root,
-            dtboDevice = if (hasPart) byName else "", soc = prop("ro.soc.model"),
+            dtboDevice = if (hasPart) byName else "", soc = p["ro.soc.model"] ?: "-",
             dtboIdx = boot.dtboIdx,
             panelName = panel,
             bootUnlocked = root && boot.isUnlockedOrange,
@@ -185,18 +210,21 @@ object Engine {
     fun readPartition(path: String): ShellResult = su("cat '$path'", 180)
 
     fun loadFromBytes(name: String, bytes: ByteArray): LoadedImage {
-        val img = DtboImage.parse(bytes, sha256Hex(bytes))
+        val hash = sha256Hex(bytes)
+        // The application keeps the complete raw image for original export and AVB inspection,
+        // while the parsed container does not need another tail copy and each read-only FDT does
+        // not need an original byte snapshot. Those snapshots are available through [raw].
+        val img = DtboImage.parse(bytes, keepTrailing = false)
         // Parse each complete tree exactly once and reuse it for validation, lineage assessment,
         // entry summaries, sibling detection and plan comparison.
-        val blobs = img.entries.map { FdtBlob.parse(it.dtBytes) }
+        val blobs = img.entries.map { FdtBlob.parse(it.dtBytes, keepOriginal = false) }
         val assessment = ImageLineageDetector.assess(img, blobs)
-        return LoadedImage(name, bytes, img, DtboImage.findAvbFooter(bytes), assessment, blobs)
+        return LoadedImage(name, bytes, img, DtboImage.findAvbFooter(bytes), assessment, blobs, hash)
     }
 
     class PlanException(message: String) : Exception(message)
 
-    fun inspectEntry(image: LoadedImage, entryIndex: Int): FdtBlob =
-        FdtBlob.parse(image.image.entries[entryIndex].dtBytes)
+    fun inspectEntry(image: LoadedImage, entryIndex: Int): FdtBlob = image.blob(entryIndex)
 
     fun entrySummary(image: LoadedImage, index: Int): String {
         val e = image.image.entries[index]
@@ -217,23 +245,31 @@ object Engine {
         fastCharge: FastChargeConfig? = null,
         profile: TuningProfile? = null,
         extraEntryIndices: List<Int> = emptyList(),
+        checkCancelled: () -> Unit = {},
     ): PatchPlan {
+        checkCancelled()
         if (entryIndex !in base.image.entries.indices) throw PlanException("条目序号越界")
         val effectiveProfile = profile ?: TuningProfiles.forLineage(base.assessment?.lineage)
         if (fastCharge != null && fastCharge.isTouched && effectiveProfile == null) {
             throw PlanException("未确认系统版本标尺，拒绝写入快充参数（请先在识别卡片确认底包版本）")
         }
         val targets = (listOf(entryIndex) + extraEntryIndices.filter { it in base.image.entries.indices && it != entryIndex }).distinct()
-        val newEntries = base.image.entries.map { it.copy(custom = it.custom.copyOf(), dtBytes = it.dtBytes.copyOf()) }.toMutableList()
+        // Keep untouched entries and their byte arrays shared with the immutable loaded image.
+        // A copy is allocated only when a target actually serializes a changed tree.
+        val newEntries = base.image.entries.toMutableList()
         val allChanges = ArrayList<Change>()
         val notes = ArrayList<String>()
         var primaryHmbirdScan: HmbirdScan? = null
 
         for (idx in targets) {
+            checkCancelled()
             val entry = base.image.entries[idx]
-            val blob = FdtBlob.parse(entry.dtBytes)
+            // Always edit a fresh tree. The cached blob is read-only application state and must
+            // remain reusable for summaries, sibling detection, and subsequent plans.
+            val blob = FdtBlob.parse(entry.dtBytes, keepOriginal = false)
             val changes = ArrayList<Change>()
             if (hmbirdOn) {
+                checkCancelled()
                 val hs = HmbirdPatcher.apply(blob, changes)
                 if (idx == entryIndex) {
                     primaryHmbirdScan = hs
@@ -241,14 +277,17 @@ object Engine {
                 }
             }
             if (fastCharge != null && fastCharge.isTouched && effectiveProfile != null) {
+                checkCancelled()
                 FastChargeEditor.apply(blob, fastCharge, changes, effectiveProfile.dataset)
             }
             if (shutdownTargetMv != null) {
+                checkCancelled()
                 PowerEditor.setShutdownVoltage(
                     blob, shutdownTargetMv, changes, batteryType,
                     effectiveProfile?.restrictUnknownBatteryToDefault ?: false,
                 )
             }
+            checkCancelled()
             if (refreshTargetHz == 0 || refreshTargetHz == 120) {
                 DisplayEditor.restoreStock(
                     blob, panelName, changes, autoDiscover = true,
@@ -261,9 +300,10 @@ object Engine {
             // Byte-exact revert guarantee: when the resulting tree equals the loaded entry's
             // original tree, reuse original bytes (skip FDT string-table canonicalization).
             if (changes.isNotEmpty() && fdtTreesEqual(blob.root, base.blob(idx).root)) {
-                newEntries[idx].dtBytes = entry.dtBytes.copyOf()
+                // No mutation occurred relative to the loaded tree. Reuse the existing entry and
+                // its exact bytes instead of allocating a second copy.
             } else if (changes.isNotEmpty()) {
-                newEntries[idx].dtBytes = blob.serialize()
+                newEntries[idx] = entry.copy(dtBytes = blob.serialize())
             }
             if (idx == entryIndex) allChanges.addAll(changes) else allChanges.addAll(changes.map { it.copy(path = "entry#$idx " + it.path) })
         }
@@ -274,11 +314,13 @@ object Engine {
             notes.add("没有改动：各条目 DTB 保持原始字节（输出容器仅去除尾部旧 AVB 以便重签）")
         }
         val rebuilt = DtboImage(base.image.headerSize, base.image.entrySize, base.image.pageSize, base.image.headerVersion, newEntries, ByteArray(0))
+        checkCancelled()
         val patched = rebuilt.serialize()
         // sanity: reparse output and verify every untouched entry is byte-identical
         val check = DtboImage.parse(patched)
         if (check.entries.size != base.image.entries.size) throw PlanException("内部校验失败：条目数量变化")
         for (i in check.entries.indices) {
+            checkCancelled()
             if (i !in targets && !check.entries[i].dtBytes.contentEquals(base.image.entries[i].dtBytes)) {
                 throw PlanException("内部校验失败：条目 #$i 被意外改动")
             }
@@ -292,6 +334,46 @@ object Engine {
     fun refreshSupport(blob: FdtBlob, panelName: String?) = DisplayEditor.scan(blob, panelName, autoDiscover = true)
 }
 
+/** Values of the read-only device probes gathered by [deviceProbeScript]. */
+internal data class DeviceProbeRaw(
+    val hasPart: Boolean,
+    val cmdline: String,
+    val batteryType: String,
+    val vbatUv: String,
+)
+
+/**
+ * One shell script that emits every remaining read-only probe with `@@KEY=` markers, so device
+ * detection starts a single process for the partition test, cmdline and (optionally) battery
+ * instead of one per read. The values feed the same parsers as before.
+ */
+internal fun deviceProbeScript(partitionPath: String, includeBattery: Boolean): String = buildString {
+    val quoted = partitionPath.replace("'", "'\\''")
+    append("printf '@@PART='; test -e '").append(quoted).append("' && echo yes || echo no; ")
+    append("printf '@@CMDLINE='; cat /proc/cmdline 2>/dev/null; printf '\\n'; ")
+    if (includeBattery) {
+        append("printf '@@BT='; cat /sys/class/oplus_chg/battery/battery_type 2>/dev/null; printf '\\n'; ")
+        append("printf '@@UV='; cat /sys/class/oplus_chg/battery/vbat_uv 2>/dev/null; printf '\\n'; ")
+    }
+}
+
+/** Parses [deviceProbeScript] output; missing markers leave the corresponding value empty. */
+internal fun parseDeviceProbeRaw(text: String): DeviceProbeRaw {
+    var hasPart = false
+    var cmdline = ""
+    var batteryType = ""
+    var vbatUv = ""
+    for (line in text.lineSequence()) {
+        when {
+            line.startsWith("@@PART=") -> hasPart = line.removePrefix("@@PART=").trim() == "yes"
+            line.startsWith("@@CMDLINE=") -> cmdline = line.removePrefix("@@CMDLINE=").trim()
+            line.startsWith("@@BT=") -> batteryType = line.removePrefix("@@BT=").trim()
+            line.startsWith("@@UV=") -> vbatUv = line.removePrefix("@@UV=").trim()
+        }
+    }
+    return DeviceProbeRaw(hasPart, cmdline, batteryType, vbatUv)
+}
+
 data class BackupOutcome(
     val backupName: String, val backupLocation: String, val sha256: String,
 )
@@ -302,7 +384,7 @@ fun saveTargetBackup(context: Context, targetSlot: String, bytes: ByteArray, sta
     val name = "dtbo_${targetSlot}_original_${stamp}.img"
     val location = ExportStorage.load(context)
     val saved = try {
-        ExportStorage.save(context, name, bytes, location)
+        ExportStorage.save(context, name, bytes, location, expectedSha256 = expected)
     } catch (e: Exception) {
         throw IllegalStateException("导出备份失败（${location.displayLabel}）：${e.message ?: e.javaClass.simpleName}", e)
     }

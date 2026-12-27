@@ -9,7 +9,9 @@ import java.util.Locale
  */
 object CacheManager {
     data class Snapshot(val bytes: Long, val files: Int)
-    data class ClearResult(val freedBytes: Long, val removedEntries: Int, val remainingBytes: Long)
+    data class ClearResult(val freedBytes: Long, val removedEntries: Int, val remaining: Snapshot) {
+        val remainingBytes: Long get() = remaining.bytes
+    }
 
     private val CACHE_DIRS = listOf("session", "avb_tmp", "unpack", "repack", "tmp")
     private val CACHE_PREFIXES = listOf("avb_sign_", "avb_verify_", "avb_inspect_", "flash_signed_")
@@ -74,8 +76,8 @@ object CacheManager {
                 removed++
             }
         }
-        val after = snapshot(cacheDir, filesDir).bytes
-        return ClearResult((before - after).coerceAtLeast(0), removed, after)
+        val after = snapshot(cacheDir, filesDir)
+        return ClearResult((before - after.bytes).coerceAtLeast(0), removed, after)
     }
 
     fun formatBytes(bytes: Long): String = when {

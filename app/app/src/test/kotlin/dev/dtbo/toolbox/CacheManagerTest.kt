@@ -59,6 +59,7 @@ class CacheManagerTest {
         assertEquals("current-session".length.toLong(), after.bytes)
         assertEquals(before.bytes - after.bytes, result.freedBytes)
         assertEquals(after.bytes, result.remainingBytes)
+        assertEquals(after, result.remaining)
     }
 
     @Test

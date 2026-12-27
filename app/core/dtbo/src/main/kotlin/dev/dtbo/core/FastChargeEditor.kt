@@ -2,6 +2,7 @@ package dev.dtbo.core
 
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /** Generated-data schema (values populated in generated ReplicaProductData.kt). */
 data class ReplicaControl(
@@ -234,9 +235,7 @@ object FastChargeEditor {
         )),
     )
 
-    private val targetCache = HashMap<String, ByteArray>()
-    private val fragIndexCache = java.util.WeakHashMap<FdtNode, FragIndex>()
-    private fun fragIndex(root: FdtNode): FragIndex = fragIndexCache.getOrPut(root) { FragIndex(root) }
+    private val targetCache = ConcurrentHashMap<String, ByteArray>()
 
     init {
         c17Dataset // triggers FastChargeDataset validation for the built-in c17 catalog
@@ -324,10 +323,10 @@ object FastChargeEditor {
         "deep_spec,term_coeff" to "放电终止系数",
     )
 
-    private fun b64(s: String): ByteArray = targetCache.getOrPut(s) { Base64.getDecoder().decode(s) }
+    private fun b64(s: String): ByteArray = targetCache.computeIfAbsent(s) { Base64.getDecoder().decode(it) }
 
     @JvmOverloads
-    fun isLayoutSupported(blob: FdtBlob, ds: FastChargeDataset = c17Dataset): Boolean = isLayoutSupported(fragIndex(blob.root), ds)
+    fun isLayoutSupported(blob: FdtBlob, ds: FastChargeDataset = c17Dataset): Boolean = isLayoutSupported(FragIndex(blob.root), ds)
 
     private fun isLayoutSupported(index: FragIndex, ds: FastChargeDataset): Boolean =
         ds.propEdits.any { findNodeForEdit(index, it.frag to it.label, it.path, it.name) != null }
@@ -439,7 +438,7 @@ object FastChargeEditor {
      * On the stock image every control reads 0; a fully applied product endpoint reads 3.
      */
     @JvmOverloads
-    fun currentLevel(blob: FdtBlob, spec: ReplicaControl, ds: FastChargeDataset = c17Dataset): Int = currentLevel(fragIndex(blob.root), spec, ds)
+    fun currentLevel(blob: FdtBlob, spec: ReplicaControl, ds: FastChargeDataset = c17Dataset): Int = currentLevel(FragIndex(blob.root), spec, ds)
 
     private fun currentLevel(index: FragIndex, spec: ReplicaControl, ds: FastChargeDataset): Int {
         val edits = ds.propEditsByOwner[spec.id].orEmpty()
@@ -472,7 +471,7 @@ object FastChargeEditor {
 
     /** Non-zero levels already present in [blob]; untouched controls stay absent. */
     @JvmOverloads
-    fun currentValues(blob: FdtBlob, ds: FastChargeDataset = c17Dataset): Map<String, Int> = currentValues(fragIndex(blob.root), ds)
+    fun currentValues(blob: FdtBlob, ds: FastChargeDataset = c17Dataset): Map<String, Int> = currentValues(FragIndex(blob.root), ds)
 
     private fun currentValues(index: FragIndex, ds: FastChargeDataset): Map<String, Int> {
         val out = LinkedHashMap<String, Int>()
@@ -533,7 +532,7 @@ object FastChargeEditor {
     /** Snapshot of what the loaded image already contains → the modify page starts at its own state. */
     @JvmOverloads
     fun detectConfig(blob: FdtBlob, ds: FastChargeDataset = c17Dataset): FastChargeConfig {
-        val index = fragIndex(blob.root)
+        val index = FragIndex(blob.root)
         if (!isLayoutSupported(index, ds)) return FastChargeConfig()
         val values = currentValues(index, ds)
         val toggles = ds.toggles.mapNotNull { t -> if (toggleApplied(index, t.id, ds)) t.id to true else null }.toMap()
@@ -606,7 +605,7 @@ object FastChargeEditor {
     /** Apply config to [blob] using [ds]; validation of all active controls happens before first mutation. */
     @JvmOverloads
     fun apply(blob: FdtBlob, config: FastChargeConfig, changes: MutableList<Change>, ds: FastChargeDataset = c17Dataset): Int {
-        val index = fragIndex(blob.root)
+        val index = FragIndex(blob.root)
         val controlById = ds.controls.associateBy { it.id }
         val toggleById = ds.toggles.associateBy { it.id }
         val ratios = HashMap<String, Double>()

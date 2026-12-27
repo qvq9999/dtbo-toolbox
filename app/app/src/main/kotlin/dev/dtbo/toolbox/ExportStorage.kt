@@ -16,6 +16,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 
 /**
@@ -99,17 +100,29 @@ object ExportStorage {
         requestedName: String,
         bytes: ByteArray,
         location: ExportLocation = load(context),
+        expectedSha256: String? = null,
     ): ExportResult {
         if (bytes.isEmpty()) throw IOException("导出内容为空")
+        val payload = Payload(bytes.size, expectedSha256?.lowercase() ?: sha256Hex(bytes)) { it.write(bytes) }
+        return savePayload(context, requestedName, location, payload)
+    }
+
+    /** Export the verified installer directly from the app cache, independent of the DTBO folder. */
+    internal fun saveDownload(context: Context, requestedName: String, file: File, expectedSha256: String): ExportResult {
+        val payload = Payload(file.length().toInt(), expectedSha256.lowercase()) { out ->
+            file.inputStream().use { it.copyTo(out, 256 * 1024) }
+        }
+        return savePayload(context, requestedName, ExportLocation(), payload)
+    }
+
+    private class Payload(val size: Int, val sha256: String, val writeTo: (OutputStream) -> Unit)
+
+    private fun savePayload(context: Context, requestedName: String, location: ExportLocation, payload: Payload): ExportResult {
         val safeName = ExportNaming.sanitize(requestedName)
-        return if (location.isDefault) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                saveViaMediaStore(context, safeName, bytes)
-            } else {
-                saveLegacy(context, safeName, bytes)
-            }
-        } else {
-            saveViaTree(context, location, safeName, bytes)
+        return when {
+            !location.isDefault -> saveViaTree(context, location, safeName, payload)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> saveViaMediaStore(context, safeName, payload)
+            else -> saveLegacy(context, safeName, payload)
         }
     }
 
@@ -133,7 +146,7 @@ object ExportStorage {
             ?: ExportLocation.CUSTOM_FALLBACK
     }
 
-    private fun saveViaTree(context: Context, location: ExportLocation, requestedName: String, bytes: ByteArray): ExportResult {
+    private fun saveViaTree(context: Context, location: ExportLocation, requestedName: String, payload: Payload): ExportResult {
         val resolver = context.contentResolver
         val treeUri = Uri.parse(location.treeUri)
         if (!isAccessValid(context, location)) {
@@ -150,15 +163,14 @@ object ExportStorage {
         } ?: throw IOException("保存目录拒绝创建文件")
         try {
             resolver.openOutputStream(docUri, "w")?.use { out ->
-                out.write(bytes)
+                payload.writeTo(out)
                 out.flush()
             } ?: throw IOException("无法打开保存目录输出流")
-            val expected = sha256Hex(bytes)
             val actual = resolver.openInputStream(docUri)?.use(::sha256Hex)
                 ?: throw IOException("无法回读已保存文件")
-            if (actual != expected) throw IOException("保存文件回读 SHA-256 不一致")
+            if (actual != payload.sha256) throw IOException("保存文件回读 SHA-256 不一致")
             val actualName = queryDisplayName(resolver, docUri) ?: candidate
-            return ExportResult(actualName, docUri, bytes.size, expected, location.displayLabel)
+            return ExportResult(actualName, docUri, payload.size, actual, location.displayLabel)
         } catch (t: Throwable) {
             runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
             throw if (t is IOException) t else IOException(t.message ?: t.javaClass.simpleName, t)
@@ -180,7 +192,7 @@ object ExportStorage {
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun saveViaMediaStore(context: Context, requestedName: String, bytes: ByteArray): ExportResult {
+    private fun saveViaMediaStore(context: Context, requestedName: String, payload: Payload): ExportResult {
         val resolver = context.contentResolver
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
         val candidate = ExportNaming.unique(requestedName, existingDownloadNames(resolver))
@@ -192,19 +204,15 @@ object ExportStorage {
         }
         val uri = resolver.insert(collection, values) ?: throw IOException("系统 Downloads 媒体库拒绝创建文件")
         try {
-            resolver.openOutputStream(uri, "w")?.use { out -> out.write(bytes) }
+            resolver.openOutputStream(uri, "w")?.use { out -> payload.writeTo(out) }
                 ?: throw IOException("无法打开 Downloads 输出流")
+            val actual = resolver.openInputStream(uri)?.use(::sha256Hex) ?: throw IOException("无法回读 Downloads 文件")
+            if (actual != payload.sha256) throw IOException("Downloads 回读 SHA-256 不一致")
             val publish = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
             val updated = resolver.update(uri, publish, null, null)
             if (updated <= 0) throw IOException("无法发布 Downloads 文件")
-            val expected = sha256Hex(bytes)
-            val actual = resolver.openInputStream(uri)?.use(::sha256Hex) ?: throw IOException("无法回读 Downloads 文件")
-            if (actual != expected) {
-                runCatching { resolver.delete(uri, null, null) }
-                throw IOException("Downloads 回读 SHA-256 不一致")
-            }
             val actualName = queryDisplayName(resolver, uri) ?: candidate
-            return ExportResult(actualName, uri, bytes.size, expected, ExportLocation.DEFAULT_LABEL)
+            return ExportResult(actualName, uri, payload.size, actual, ExportLocation.DEFAULT_LABEL)
         } catch (t: Throwable) {
             runCatching { resolver.delete(uri, null, null) }
             throw if (t is IOException) t else IOException(t.message ?: t.javaClass.simpleName, t)
@@ -245,7 +253,7 @@ object ExportStorage {
     }
 
     @Suppress("DEPRECATION")
-    private fun saveLegacy(context: Context, requestedName: String, bytes: ByteArray): ExportResult {
+    private fun saveLegacy(context: Context, requestedName: String, payload: Payload): ExportResult {
         val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("无法打开公共 Download 文件夹")
         val dot = requestedName.lastIndexOf('.')
@@ -261,15 +269,14 @@ object ExportStorage {
         }
         try {
             FileOutputStream(target).use { out ->
-                out.write(bytes)
+                payload.writeTo(out)
                 out.flush()
                 out.fd.sync()
             }
-            val expected = sha256Hex(bytes)
             val actual = target.inputStream().use(::sha256Hex)
-            if (actual != expected) throw IOException("Downloads 回读 SHA-256 不一致")
+            if (actual != payload.sha256) throw IOException("Downloads 回读 SHA-256 不一致")
             MediaScannerConnection.scanFile(context, arrayOf(target.absolutePath), arrayOf(MIME_TYPE), null)
-            return ExportResult(target.name, Uri.fromFile(target), bytes.size, expected, ExportLocation.DEFAULT_LABEL)
+            return ExportResult(target.name, Uri.fromFile(target), payload.size, actual, ExportLocation.DEFAULT_LABEL)
         } catch (t: Throwable) {
             runCatching { target.delete() }
             throw if (t is IOException) t else IOException(t.message ?: t.javaClass.simpleName, t)

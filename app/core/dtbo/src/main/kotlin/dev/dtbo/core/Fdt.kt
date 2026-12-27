@@ -29,6 +29,17 @@ class FdtNode(val name: String) {
         for (c in children) yieldAll(c.walk(if (path == "/") "/${c.name}" else "$path/${c.name}"))
     }
 
+    /** Same pre-order as walk(), without allocating paths for node-only queries. */
+    internal fun nodes(): Sequence<FdtNode> = sequence {
+        val pending = ArrayDeque<FdtNode>()
+        pending.addLast(this@FdtNode)
+        while (pending.isNotEmpty()) {
+            val node = pending.removeLast()
+            yield(node)
+            for (i in node.children.lastIndex downTo 0) pending.addLast(node.children[i])
+        }
+    }
+
     fun deepCopy(): FdtNode {
         val n = FdtNode(name)
         for (p in props) n.props.add(FdtProperty(p.name, p.value.copyOf()))
@@ -150,7 +161,8 @@ class FdtBlob(
             return h
         }
 
-        fun parse(bytes: ByteArray): FdtBlob {
+        @JvmOverloads
+        fun parse(bytes: ByteArray, keepOriginal: Boolean = true): FdtBlob {
             val h = parseHeader(bytes)
             val limit = h.totalsize
             var rsvEnd = h.offMemRsvmap
@@ -167,10 +179,11 @@ class FdtBlob(
             var root: FdtNode? = null
             var p = h.offStruct
             val structEnd = h.offStruct + h.sizeStruct
-            fun nameAt(off: Int): String {
+            val names = HashMap<Int, String>()
+            fun nameAt(off: Int): String = names.getOrPut(off) {
                 var e = off
                 while (e < limit && bytes[e].toInt() != 0) e++
-                return bytes.decodeToString(off, e)
+                bytes.decodeToString(off, e)
             }
             while (p + 4 <= structEnd) {
                 val token = readBe32(bytes, p); p += 4
@@ -203,7 +216,8 @@ class FdtBlob(
             }
             if (stack.isNotEmpty()) throw FdtException("unbalanced FDT nodes")
             val r = root ?: throw FdtException("no root node")
-            return FdtBlob(r, reserve, h.version, h.lastCompVersion, h.bootCpuidPhys, bytes.copyOfRange(0, h.totalsize))
+            val original = if (keepOriginal) bytes.copyOfRange(0, h.totalsize) else null
+            return FdtBlob(r, reserve, h.version, h.lastCompVersion, h.bootCpuidPhys, original)
         }
     }
 }

@@ -88,6 +88,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import dev.dtbo.core.Change
@@ -169,7 +170,7 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
         if (state.storagePermissionRequest > 0) storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
     }
     LaunchedEffect(Unit) { state.initialize(initialUri) }
-    LaunchedEffect(tab) { if (tab == 2) state.refreshCloudStatus() }
+    LaunchedEffect(tab) { if (tab == 2) state.refreshCloudStatusOnce() }
     val light = remember { lightColorScheme(primary = BrandTeal, onPrimary = Color.White) }
     val dark = remember { darkColorScheme(primary = BrandTealLight, onPrimary = Color(0xFF003731)) }
     val controller = remember { ThemeController(ColorSchemeMode.System, lightColors = light, darkColors = dark) }
@@ -182,7 +183,12 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
     )
     val subtitle = when (tab) {
         0 -> state.status
-        1 -> if (state.image == null) "尚未载入镜像" else "条目 #${state.selectedEntry} · 待写入 ${state.changes.size} 项"
+        1 -> when {
+            state.image == null -> "尚未载入镜像"
+            state.planning -> "条目 #${state.selectedEntry} · 正在更新预览…"
+            state.planError != null -> "条目 #${state.selectedEntry} · 预览生成失败"
+            else -> "条目 #${state.selectedEntry} · 待写入 ${state.changes.size} 项"
+        }
         2 -> "com.oplus.cosa · 项目号 ${state.cloudSelectedPrjname}"
         3 -> "当前槽 ${state.currentSlotLetter.uppercase()} · 刷写与备份"
         else -> "保存位置 · 刷入 · 关于"
@@ -229,9 +235,6 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
                         userScrollEnabled = true,
                     ) { page ->
                         val pageScroll = state.scrollStateFor(page)
-                        LaunchedEffect(pageScroll) {
-                            snapshotFlow { pageScroll.value }.collect { state.pageScrollPositions[page] = it }
-                        }
                         Column(
                             modifier = Modifier.fillMaxSize().background(colors.backgroundWithCard).verticalScroll(pageScroll).padding(horizontal = 14.dp),
                         ) {
@@ -638,6 +641,33 @@ private fun friendlyName(c: Change): String {
     }
 }
 
+private data class TargetSwitch(val label: String, val select: () -> Unit)
+
+@Composable
+private fun ConfirmTargetSwitch(target: TargetSwitch, enabled: Boolean, onDismiss: () -> Unit) {
+    Dialog(onDismissRequest = onDismiss) {
+        Card(Modifier.fillMaxWidth(), cornerRadius = 20.dp, insideMargin = PaddingValues(18.dp)) {
+            Text(
+                "切换到${target.label}？",
+                style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold),
+                color = COUITheme.colorScheme.labelPrimary,
+            )
+            Text(
+                "切换后将重新读取镜像设置，并重置本次编辑。",
+                style = COUITheme.textStyles.bodyS, color = COUITheme.colorScheme.labelSecondary,
+                modifier = Modifier.padding(vertical = 12.dp),
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionButton("取消", Modifier.weight(1f), style = "soft", onClick = onDismiss)
+                ActionButton("重置并切换", Modifier.weight(1f), enabled = enabled, style = "danger") {
+                    onDismiss()
+                    target.select()
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ModifyPage(state: AppState) {
     val cs = COUITheme.colorScheme
@@ -650,6 +680,30 @@ private fun ModifyPage(state: AppState) {
     val summary = state.entrySummaries.getOrNull(state.selectedEntry) ?: ""
     val assessment = state.imageAssessment
     val isAuto = state.lineageOverride == null
+    val committedHz = state.refreshTargetHz
+    val committedText = if (committedHz in 121..175) committedHz.toString() else ""
+    val refreshInput = remember(img.sha256, state.selectedEntry, state.activeLineage, committedHz) {
+        mutableStateOf(TextFieldValue(committedText, TextRange(committedText.length)))
+    }
+    var customField by refreshInput
+    var customFieldDirty by remember(img.sha256, state.selectedEntry, state.activeLineage, committedHz) { mutableStateOf(false) }
+    var pendingSwitch by remember(img.sha256, state.selectedEntry, state.activeLineage) { mutableStateOf<TargetSwitch?>(null) }
+    fun requestSwitch(label: String, select: () -> Unit) {
+        if (state.hasPendingEdits || customField.text != committedText) {
+            pendingSwitch = TargetSwitch(label, select)
+        } else {
+            select()
+        }
+    }
+    fun selectLineage(lineage: Lineage?) {
+        if (lineage == state.lineageOverride) return
+        val effective = lineage ?: assessment?.lineage ?: Lineage.UNKNOWN
+        val label = if (lineage == null) "自动标尺（${effective.label}）" else "${lineage.label} 标尺"
+        requestSwitch(label) { state.selectLineageOverride(lineage) }
+    }
+    pendingSwitch?.let { target ->
+        ConfirmTargetSwitch(target, enabled = !state.busy && !state.planning, onDismiss = { pendingSwitch = null })
+    }
     val syncNote = if (state.syncSiblingEntries) " · 同步 #${state.siblingEntryCandidates.joinToString("#")}" else ""
     FeatureCard(
         title = "自动识别目标", subtitle = "${state.autoTargetReason} → #${state.selectedEntry}$syncNote", icon = COUIIcons.Ok, tint = cs.primary,
@@ -668,7 +722,7 @@ private fun ModifyPage(state: AppState) {
                 Switch(
                     checked = state.syncSiblingEntries,
                     onCheckedChange = { state.updateSyncSiblingEntries(it) },
-                    enabled = !state.busy,
+                    enabled = !state.busy && !state.planning,
                     modifier = Modifier.height(28.dp),
                 )
             }
@@ -676,14 +730,16 @@ private fun ModifyPage(state: AppState) {
         Text(summary, style = COUITheme.textStyles.bodyXS.copy(fontFamily = FontFamily.Monospace), color = cs.labelSecondary, modifier = Modifier.padding(top = 2.dp), maxLines = 1)
         Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("标尺", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary)
-            CompactChoiceChip("自动", isAuto, !state.busy, Modifier.weight(1f)) { state.selectLineageOverride(null) }
-            CompactChoiceChip("c16", state.activeLineage == Lineage.SUN_C16_16_10_500 && !isAuto, !state.busy, Modifier.weight(1f)) { state.selectLineageOverride(Lineage.SUN_C16_16_10_500) }
-            CompactChoiceChip("c17", state.activeLineage == Lineage.SUN_C17_300 && !isAuto, !state.busy, Modifier.weight(1f)) { state.selectLineageOverride(Lineage.SUN_C17_300) }
+            CompactChoiceChip("自动", isAuto, !state.busy && !state.planning, Modifier.weight(1f)) { selectLineage(null) }
+            CompactChoiceChip("c16", state.activeLineage == Lineage.SUN_C16_16_10_500 && !isAuto, !state.busy && !state.planning, Modifier.weight(1f)) { selectLineage(Lineage.SUN_C16_16_10_500) }
+            CompactChoiceChip("c17", state.activeLineage == Lineage.SUN_C17_300 && !isAuto, !state.busy && !state.planning, Modifier.weight(1f)) { selectLineage(Lineage.SUN_C17_300) }
         }
         Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("条目", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary)
             for (i in img.image.entries.indices) {
-                CompactChoiceChip("#$i", state.selectedEntry == i, !state.busy, Modifier.weight(1f)) { state.selectEntry(i) }
+                CompactChoiceChip("#$i", state.selectedEntry == i, !state.busy && !state.planning, Modifier.weight(1f)) {
+                    if (state.selectedEntry != i) requestSwitch("条目 #$i") { state.selectEntry(i) }
+                }
             }
         }
     }
@@ -813,15 +869,15 @@ private fun ModifyPage(state: AppState) {
         icon = COUIIcons.ScreenCapture, tint = AccentSky,
         trailing = { Pill(if (state.refreshTargetHz == 0) "默认" else "${state.refreshTargetHz}Hz", if (state.refreshTargetHz == 0) cs.labelSecondary else AccentAmber) },
     ) {
-        var customField by remember { mutableStateOf(TextFieldValue(if (state.refreshTargetHz in 121..175) state.refreshTargetHz.toString() else "")) }
         var invalidSubmit by remember { mutableStateOf(false) }
         val customVal = customField.text.toIntOrNull()
         val customValid = customVal != null && customVal in 121..175
         fun commitCustom(showError: Boolean): Boolean {
             val v = customVal
             return if (v != null && v in 121..175) {
-                state.updateRefreshTarget(v)
+                if (v != state.refreshTargetHz) state.updateRefreshTarget(v)
                 invalidSubmit = false
+                customFieldDirty = false
                 true
             } else {
                 invalidSubmit = showError
@@ -837,6 +893,7 @@ private fun ModifyPage(state: AppState) {
                         val next = if (state.refreshTargetHz == hz && hz != 0) 0 else hz
                         state.updateRefreshTarget(next)
                         customField = TextFieldValue(if (next in 121..175) next.toString() else "")
+                        customFieldDirty = false
                         invalidSubmit = false
                     },
                 )
@@ -850,10 +907,11 @@ private fun ModifyPage(state: AppState) {
                         val digits = raw.text.filter { it.isDigit() }.take(3)
                         val pos = raw.text.take(raw.selection.start.coerceIn(0, raw.text.length)).count { it.isDigit() }.coerceIn(0, digits.length)
                         customField = TextFieldValue(digits, selection = TextRange(pos))
+                        customFieldDirty = true
                         invalidSubmit = false
                     },
                     modifier = Modifier.weight(1f).onFocusChanged { f ->
-                        if (!f.isFocused && customField.text.isNotBlank()) commitCustom(false)
+                        if (!f.isFocused && customFieldDirty) commitCustom(false)
                     },
                     label = "自定义 121–175 Hz",
                     singleLine = true,
@@ -874,13 +932,36 @@ private fun ModifyPage(state: AppState) {
         }
     }
 
-    SectionHeader("改动预览", if (state.plan != null) "${state.changes.size} 项" else null)
+    SectionHeader(
+        "改动预览",
+        when {
+            state.planning -> "正在更新…"
+            state.plan != null -> "${state.changes.size} 项"
+            else -> null
+        },
+    )
     FeatureCard(
         title = "待写入设置", icon = COUIIcons.Edit, tint = cs.primary,
-        trailing = { Pill("${state.changes.size} 项", if (state.changes.isEmpty()) cs.labelSecondary else cs.primary) },
+        trailing = {
+            Pill(
+                if (state.planning) "更新中…" else "${state.changes.size} 项",
+                if (state.planning) AccentAmber else if (state.changes.isEmpty()) cs.labelSecondary else cs.primary,
+            )
+        },
     ) {
+        if (state.planning) {
+            Text(
+                if (state.changes.isEmpty()) "正在计算修改结果…" else "正在更新修改结果，下面暂时保留上一份预览。",
+                style = COUITheme.textStyles.bodyXS, color = AccentAmber,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
         state.planError?.let { Text(it, style = COUITheme.textStyles.bodyS, color = cs.error) }
-        val grouped = state.changes.groupBy { Triple(it.module, friendlyName(it), it.oldValue to it.newValue) }.entries.toList()
+        // Grouping depends only on the change list; cache it so unrelated recompositions
+        // (slider drags, planning flag flips) do not regroup every change on every frame.
+        val grouped = remember(state.changes) {
+            state.changes.groupBy { Triple(it.module, friendlyName(it), it.oldValue to it.newValue) }.entries.toList()
+        }
         grouped.forEachIndexed { i, entry ->
             val module = entry.key.first
             val label = entry.key.second
@@ -909,6 +990,14 @@ private fun ModifyPage(state: AppState) {
             enabled = !state.busy && !state.planning && state.plan != null && state.changes.isNotEmpty(),
             style = "primary", onClick = { state.exportPatched() },
         )
+        state.exportMessage?.let {
+            Text(
+                it,
+                style = COUITheme.textStyles.bodyS,
+                color = if (state.exportMessageIsError || it.startsWith("导出失败")) cs.error else cs.primary,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
     }
 }
 
@@ -1129,7 +1218,7 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
         state.exportMessage?.let {
             Text(
                 it, style = COUITheme.textStyles.bodyS,
-                color = if (it.startsWith("导出失败")) cs.error else cs.primary,
+                color = if (state.exportMessageIsError || it.startsWith("导出失败")) cs.error else cs.primary,
                 modifier = Modifier.padding(top = 8.dp, start = 4.dp, end = 4.dp),
             )
         }
@@ -1211,11 +1300,24 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
             Modifier.fillMaxWidth().padding(top = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            ActionButton(
-                "选择 dtbo.img", modifier = Modifier.weight(1f),
-                enabled = !state.busy && !state.planning && !pendingReboot,
-                style = "tonal", onClick = onPickFlash,
-            )
+            if (ext != null) {
+                ActionButton(
+                    "改用当前镜像", modifier = Modifier.weight(1f),
+                    enabled = !state.busy && !state.planning && !pendingReboot,
+                    style = "soft", onClick = { state.clearExternalFlash() },
+                )
+                ActionButton(
+                    "更换外部镜像", modifier = Modifier.weight(1f),
+                    enabled = !state.busy && !state.planning && !pendingReboot,
+                    style = "tonal", onClick = onPickFlash,
+                )
+            } else {
+                ActionButton(
+                    "选择 dtbo.img", modifier = Modifier.weight(1f),
+                    enabled = !state.busy && !state.planning && !pendingReboot,
+                    style = "tonal", onClick = onPickFlash,
+                )
+            }
             ActionButton(
                 text = primaryLabel, modifier = Modifier.weight(1.35f), enabled = primaryEnabled,
                 style = if (primaryDanger) "danger" else "primary",
@@ -1662,7 +1764,17 @@ private fun DisplayModeDialog(state: AppState) {
                 }
                 state.displayMessage?.let { msg ->
                     val err = msg.startsWith("切换失败") || msg.startsWith("读取")
-                    Text(msg, style = COUITheme.textStyles.bodyXS, color = if (err) cs.error else cs.primary, modifier = Modifier.padding(top = 8.dp))
+                    val warn = msg.startsWith("系统仍") || msg.startsWith("系统未") || msg.startsWith("未能确认")
+                    Text(
+                        msg,
+                        style = COUITheme.textStyles.bodyXS,
+                        color = when {
+                            err -> cs.error
+                            warn -> AccentAmber
+                            else -> cs.primary
+                        },
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                 }
                 Spacer(Modifier.height(12.dp))
                 ActionButton("关闭", modifier = Modifier.fillMaxWidth(), style = "primary", onClick = { state.dismissDisplayModeDialog() })

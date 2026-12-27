@@ -130,7 +130,9 @@ object ImageLineageDetector {
         var modelSample = ""
 
         for (i in image.entries.indices) {
-            val blob = blobs?.getOrNull(i) ?: runCatching { FdtBlob.parse(image.entries[i].dtBytes) }.getOrNull()
+            val blob = blobs?.getOrNull(i) ?: runCatching {
+                FdtBlob.parse(image.entries[i].dtBytes, keepOriginal = false)
+            }.getOrNull()
             if (blob == null) continue
             total++
             val root = blob.root
@@ -146,7 +148,7 @@ object ImageLineageDetector {
             var hasChgRecovery = false
             var hasMmConfig = false
             var hasQcCheck = false
-            for ((_, n) in root.walk()) {
+            for (n in root.nodes()) {
                 when (n.name) {
                     "oplus,chg_quirks" -> hasChgQuirks = true
                     "oplus,retention_charge" -> hasRetention = true

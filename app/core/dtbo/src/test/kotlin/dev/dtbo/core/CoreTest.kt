@@ -5,6 +5,8 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class CoreTest {
@@ -78,6 +80,24 @@ class CoreTest {
     }
 
     @Test
+    fun lightweightFdtRetainsTraversalOrderAndIndependentPropertyValues() {
+        val raw = fixture().serialize()
+        val padded = raw + byteArrayOf(1, 2)
+        val full = FdtBlob.parse(padded)
+        val light = FdtBlob.parse(padded, keepOriginal = false)
+        padded.fill(0)
+        assertContentEquals(raw, full.original)
+        assertNull(light.original)
+        assertContentEquals(raw, light.serialize())
+        assertEquals(light.root.walk().map { it.second }.toList(), light.root.nodes().toList())
+
+        val targets = light.root.nodes().mapNotNull { it.prop("target") }.toList()
+        assertSame(targets[0].name, targets[1].name)
+        targets[0].value.fill(0)
+        assertEquals(0xffffffffL, targets[1].value.beU32())
+    }
+
+    @Test
     fun dtboTableRoundTripPreservesEntriesAndAlignment() {
         val blob = fixture()
         val a = blob.serialize()
@@ -87,7 +107,7 @@ class CoreTest {
             DtboEntry(1, second.size, 0, 0x6018, 3, ByteArray(16), second),
         ), ByteArray(0))
         val raw = img.serialize()
-        val parsed = DtboImage.parse(raw, sha256Hex(raw))
+        val parsed = DtboImage.parse(raw)
         assertEquals(2, parsed.entries.size)
         assertEquals(4096, parsed.entries[0].dtOffset)
         assertEquals(0, parsed.entries[0].dtOffset % 4096)
@@ -98,6 +118,41 @@ class CoreTest {
         assertContentEquals(second, parsed.entries[1].dtBytes)
         assertContentEquals(raw, parsed.serialize())
         assertTrue(parsed.entries[0].dtBytes.size == parsed.entries[0].dtSize)
+    }
+
+    @Test
+    fun cachedEntrySelectionMatchesFreshParsingWithOrWithoutTrailingData() {
+        val entries = listOf(FdtBlob(node(""), ByteArray(16)), fixture()).mapIndexed { index, blob ->
+            val data = blob.serialize()
+            DtboEntry(index, data.size, 0, 0, 0, ByteArray(16), data)
+        }
+        val raw = DtboImage(32, 32, 4096, 0, entries.toMutableList(), ByteArray(0)).serialize()
+        val tail = byteArrayOf(5, 6, 7)
+        val full = DtboImage.parse(raw + tail)
+        val light = DtboImage.parse(raw + tail, keepTrailing = false)
+        assertContentEquals(tail, full.trailing)
+        assertTrue(light.trailing.isEmpty())
+        assertContentEquals(raw, light.serialize())
+        val blobs = light.entries.map { FdtBlob.parse(it.dtBytes, keepOriginal = false) }
+        val panel = DisplayEditor.PANEL_AB849_A0022
+        for (runtime in listOf(false, true)) {
+            val expected = DtboCompatibility.pick(full, null, "0", panel, runtime)
+            assertEquals(if (runtime) 0 else 1, expected.index)
+            assertEquals(expected, DtboCompatibility.pick(light, null, "0", panel, runtime, blobs = blobs))
+            assertEquals(expected, DtboCompatibility.pick(light, null, "0", panel, runtime, blobs = blobs.take(1)))
+        }
+    }
+
+    @Test
+    fun fastChargeDetectionRebuildsLabelsWhenFixupsChange() {
+        val blob = fixture()
+        val wired = blob.root.nodes().first { it.name == "oplus,wired" }
+        wired.props.add(FdtProperty("oplus_spec,pd-iclmax-ma", u32Bytes(3000)))
+        wired.props.add(FdtProperty("oplus_spec,qc-iclmax-ma", u32Bytes(3000)))
+        val control = assertNotNull(FastChargeEditor.control("w_pd_icl"))
+        assertEquals(FastChargeEditor.MAX_LEVEL, FastChargeEditor.currentLevel(blob, control))
+        blob.root.child("__fixups__")!!.props.clear()
+        assertEquals(0, FastChargeEditor.currentLevel(blob, control))
     }
 
     @Test

@@ -46,16 +46,14 @@ internal fun bootStateFrom(bootConfigText: String, prop: (String) -> String): Bo
 
     val verified = pick("androidboot.verifiedbootstate", "ro.boot.verifiedbootstate")
         .lowercase().ifEmpty { "unknown" }
-    val cfgDeviceState = cfg["androidboot.vbmeta.device_state"]?.trim()?.lowercase()
-    val propDeviceState = propValue("ro.boot.vbmeta.device_state").lowercase()
-    val lockProp = propValue("ro.boot.flash.locked")
-    val deviceState = when {
-        !cfgDeviceState.isNullOrEmpty() -> cfgDeviceState
-        propDeviceState == "locked" || propDeviceState == "unlocked" -> propDeviceState
-        lockProp == "1" -> "locked"
-        lockProp == "0" -> "unlocked"
-        else -> "unknown"
-    }
+    // Each property lookup starts a shell. Read only as far as the first usable source.
+    val deviceState = cfg["androidboot.vbmeta.device_state"]?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        ?: propValue("ro.boot.vbmeta.device_state").lowercase().takeIf { it == "locked" || it == "unlocked" }
+        ?: when (propValue("ro.boot.flash.locked")) {
+            "1" -> "locked"
+            "0" -> "unlocked"
+            else -> "unknown"
+        }
     val fromBootConfig = !cfg["androidboot.verifiedbootstate"].isNullOrBlank() ||
         !cfg["androidboot.vbmeta.device_state"].isNullOrBlank()
     return BootState(

@@ -23,7 +23,7 @@ class DtboImage(
     val pageSize: Int,
     val headerVersion: Long,
     val entries: MutableList<DtboEntry>,
-    /** Bytes physically after total_size (e.g. AVB footer / padding); kept for inspection. */
+    /** Bytes after total_size (e.g. AVB footer / padding), empty if keepTrailing is false. */
     val trailing: ByteArray,
 ) {
     fun serialize(pageSize: Int = this.pageSize): ByteArray {
@@ -55,7 +55,8 @@ class DtboImage(
         const val DTBO_MAGIC = 0xd7b7ab1e.toInt()
         val AVB_MAGIC = "AVBf".encodeToByteArray()
 
-        fun parse(bytes: ByteArray, sha256: String = ""): DtboImage {
+        @JvmOverloads
+        fun parse(bytes: ByteArray, keepTrailing: Boolean = true): DtboImage {
             if (bytes.size < 32) throw DtboException("image too small")
             if (bytes.beU32(0).toInt() != DTBO_MAGIC) throw DtboException("not a DTBO image (magic 0x${bytes.beU32(0).toInt().toUInt().toString(16)})")
             val total = bytes.beU32(4); val headerSize = bytes.beU32(8); val entrySize = bytes.beU32(12)
@@ -76,7 +77,7 @@ class DtboImage(
                 if (h.totalsize > dtSize.toInt()) throw DtboException("entry $i FDT totalsize ${h.totalsize} exceeds dt_size $dtSize")
                 entries.add(DtboEntry(i, dtSize.toInt(), dtOff.toInt(), bytes.beU32(o + 8), bytes.beU32(o + 12), bytes.copyOfRange(o + 16, o + 32), dt))
             }
-            val tail = bytes.copyOfRange(total.toInt(), bytes.size)
+            val tail = if (keepTrailing) bytes.copyOfRange(total.toInt(), bytes.size) else ByteArray(0)
             return DtboImage(headerSize.toInt(), entrySize.toInt(), pageSize.toInt(), version, entries, tail)
         }
 
