@@ -20,7 +20,10 @@ class C16ProfileTest {
     private val panel = DisplayEditor.PANEL_AB849_A0022
     private val timings = "qcom,mdss-dsi-display-timings"
 
-    private fun load(f: File): DtboImage? = if (f.exists()) DtboImage.parse(f.readBytes()) else null
+    private fun load(f: File): DtboImage {
+        assumeTrue("Missing fixture: ${f.name}", f.isFile)
+        return DtboImage.parse(f.readBytes())
+    }
 
     private fun prop(node: FdtNode, name: String): ByteArray? = node.prop(name)?.value
 
@@ -46,15 +49,13 @@ class C16ProfileTest {
     @Test
     fun lineageDetectedOnC16AndC17ForOfficialAndThirdPartyImages() {
         val c16s = load(c16StockFile); val c16p = load(c16ProdFile)
-        assumeTrue("c16 fixtures missing", c16s != null && c16p != null)
         val c17s = load(c17StockFile); val c17p = load(c17ProdFile)
-        assumeTrue("c17 fixtures missing", c17s != null && c17p != null)
 
         for ((img, expected, jz) in listOf(
-            Triple(c16s!!, Lineage.SUN_C16_16_10_500, false),
-            Triple(c16p!!, Lineage.SUN_C16_16_10_500, true),
-            Triple(c17s!!, Lineage.SUN_C17_300, false), // hmbird present does not change lineage
-            Triple(c17p!!, Lineage.SUN_C17_300, true),
+            Triple(c16s, Lineage.SUN_C16_16_10_500, false),
+            Triple(c16p, Lineage.SUN_C16_16_10_500, true),
+            Triple(c17s, Lineage.SUN_C17_300, false), // hmbird present does not change lineage
+            Triple(c17p, Lineage.SUN_C17_300, true),
         )) {
             val a = ImageLineageDetector.assess(img)
             assertEquals(expected, a.lineage, img.entries.size.toString())
@@ -78,7 +79,7 @@ class C16ProfileTest {
 
     @Test
     fun mixedVersionWitnessesFallBackToUnknownAndNoDefaultProfile() {
-        val c16s = load(c16StockFile) ?: return
+        val c16s = load(c16StockFile)
         val entries = c16s.entries.map { e ->
             val b = FdtBlob.parse(e.dtBytes)
             // Inject a strong c17 witness (oplus,chg_recovery/chg_state_keep) into every overlay to force mixed evidence
@@ -99,7 +100,7 @@ class C16ProfileTest {
 
     @Test
     fun entryPickUsesPreferredHardwareVariantWhenDtboIdxDoesNotMatch() {
-        val c16s = load(c16StockFile) ?: return
+        val c16s = load(c16StockFile)
         val pick = DtboCompatibility.pick(c16s, "24600", "2", panel, false, listOf(40L))
         assertEquals(5, pick.index, "hw40 variant (#5) preferred over first-listed #4")
         assertTrue(pick.projectMatched && pick.panelMatched)
@@ -111,8 +112,8 @@ class C16ProfileTest {
 
     @Test
     fun c16StockHasZeroFalsePositiveAndC16ThirdPartyReadsFullEndpoint() {
-        val c16s = load(c16StockFile) ?: return
-        val c16p = load(c16ProdFile) ?: return
+        val c16s = load(c16StockFile)
+        val c16p = load(c16ProdFile)
         val ds = TuningProfiles.C16_PROFILE.dataset
         assertNull(FastChargeEditor.control("u_core_arr", ds), "u_core_arr is not a delta on c16 lineage")
         assertNotNull(FastChargeEditor.control("w_vb_offset", ds))
@@ -208,8 +209,8 @@ class C16ProfileTest {
 
     @Test
     fun c16ProfileMaxedReproducesThirdPartySemanticsAndFactoryRestoreRecoversStock() {
-        val c16s = load(c16StockFile) ?: return
-        val c16p = load(c16ProdFile) ?: return
+        val c16s = load(c16StockFile)
+        val c16p = load(c16ProdFile)
         val ds = TuningProfiles.C16_PROFILE.dataset
         val stockBlob = FdtBlob.parse(c16s.entries[5].dtBytes) // hw40 variant
         val refRoot = FdtBlob.parse(c16p.entries[0].dtBytes).root // same hw40 0x6018 variant
@@ -279,8 +280,8 @@ class C16ProfileTest {
 
     @Test
     fun c16ThirdPartyToggleRestoreDoesNotInjectC17PropertiesOrLengths() {
-        val c16s = load(c16StockFile) ?: return
-        val c16p = load(c16ProdFile) ?: return
+        val c16s = load(c16StockFile)
+        val c16p = load(c16ProdFile)
         val ds = TuningProfiles.C16_PROFILE.dataset
         val blob = FdtBlob.parse(c16p.entries[0].dtBytes)
         val stockBlob = FdtBlob.parse(c16s.entries[5].dtBytes)
@@ -329,8 +330,8 @@ class C16ProfileTest {
 
     @Test
     fun c16DefaultDisplayRestoreDoesNotAddBacklightPropAndOverclockMatchesProduct175() {
-        val c16s = load(c16StockFile) ?: return
-        val c16p = load(c16ProdFile) ?: return
+        val c16s = load(c16StockFile)
+        val c16p = load(c16ProdFile)
         val stockBlob = FdtBlob.parse(c16s.entries[5].dtBytes)
         val ch = ArrayList<Change>()
         assertEquals(3, DisplayEditor.restoreStock(stockBlob, panel, ch, autoDiscover = true, restoreBacklightProp = false))
@@ -358,7 +359,7 @@ class C16ProfileTest {
 
     @Test
     fun foreignArrayLengthMismatchIsRejectedBeforeAnyMutation() {
-        val c17s = load(c17StockFile) ?: return
+        val c17s = load(c17StockFile)
         val blob = FdtBlob.parse(c17s.entries[2].dtBytes)
         // Corrupt an array target's length (w_fcc fccmax-ma-lv) to simulate a foreign table shape.
         val wired = findNode(blob.root) { it.name == "oplus,wired" }!!

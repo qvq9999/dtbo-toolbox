@@ -15,7 +15,7 @@ object CacheManager {
 
     private val CACHE_DIRS = listOf("session", "avb_tmp", "unpack", "repack", "tmp")
     private val CACHE_PREFIXES = listOf("avb_sign_", "avb_verify_", "avb_inspect_", "flash_signed_")
-    private val FILES_DIRS = listOf("session", "backups", "unpack", "repack", "tmp", "bin")
+    private val FILES_DIRS = listOf("session", "unpack", "repack", "tmp", "bin")
     private val FILES_ENTRIES = listOf("last_signed_dtbo.img")
 
     private fun managedEntries(cacheDir: File, filesDir: File): List<File> {
@@ -39,6 +39,11 @@ object CacheManager {
             }
         }
         return bytes to files
+    }
+
+    /** Activity teardown must not remove a staging file still used by an IO worker. */
+    internal fun clearSessions(cacheDir: File) {
+        File(cacheDir, "session").deleteRecursively()
     }
 
     fun snapshot(cacheDir: File, filesDir: File): Snapshot {

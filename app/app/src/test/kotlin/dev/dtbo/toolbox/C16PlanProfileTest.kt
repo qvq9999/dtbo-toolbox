@@ -23,12 +23,15 @@ class C16PlanProfileTest {
     private val panel = "qcom,mdss_dsi_panel_AB849_P_1_A0022_dsc_cmd"
     private val battery = "silicon_p_x24"
 
-    private fun load(f: File): LoadedImage? = if (f.isFile) Engine.loadFromBytes(f.name, f.readBytes()) else null
+    private fun load(f: File): LoadedImage {
+        org.junit.Assume.assumeTrue("Missing fixture: ${f.name}", f.isFile)
+        return Engine.loadFromBytes(f.name, f.readBytes())
+    }
 
     @Test
     fun loadDetectsC16LineageAndDefaultImportPlanChangesNothingByteForByte() {
         for ((file, expectedEntry) in listOf(c16StockFile to 5, c16ProdFile to 0)) {
-            val img = load(file) ?: return
+            val img = load(file)
             val a = img.assessment!!
             assertEquals(Lineage.SUN_C16_16_10_500, a.lineage)
             assertEquals(Confidence.HIGH, a.confidence)
@@ -65,7 +68,7 @@ class C16PlanProfileTest {
 
     @Test
     fun unknownLineageLocksFastChargeUnlessProfileExplicitlyGiven() {
-        val base = load(c16StockFile) ?: return
+        val base = load(c16StockFile)
         val unknownImg = base.copy(
             assessment = ImageAssessment(Lineage.UNKNOWN, Confidence.MEDIUM, true, false, "测试未知", emptyList(), emptyList()),
         )
@@ -84,7 +87,7 @@ class C16PlanProfileTest {
 
     @Test
     fun siblingSyncWritesOnlyRequestedEntriesAndLeavesOthersByteIdentical() {
-        val img = load(c16StockFile) ?: return
+        val img = load(c16StockFile)
         val ds = TuningProfiles.C16_PROFILE.dataset
         val plan = Engine.buildPlan(
             img, 5, false, null, 0, panel, battery, FastChargeConfig(mapOf("w_pd_icl" to 1)),
@@ -106,7 +109,7 @@ class C16PlanProfileTest {
 
     @Test
     fun factoryRestoreOnC16ThirdPartyRestoresFactoryDetection() {
-        val img = load(c16ProdFile) ?: return
+        val img = load(c16ProdFile)
         val profile = TuningProfiles.C16_PROFILE
         val ds = profile.dataset
         val factory = FastChargeConfig(

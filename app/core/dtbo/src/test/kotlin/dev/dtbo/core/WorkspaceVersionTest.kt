@@ -39,7 +39,6 @@ class WorkspaceVersionTest {
     fun targetRecognitionReadsEachImagesOwnIdentityAndPanels() {
         assumeTrue("real c17 fixture absent: $realFile", realFile.exists())
         val real = load(realFile)
-        val old = load(oldFile)
         if (real != null) {
             val pick = DtboCompatibility.pick(real, "24600", "2", runtimePanel, isRuntimePartition = false)
             assertEquals(2, pick.index)
@@ -51,7 +50,13 @@ class WorkspaceVersionTest {
             val imported = DtboCompatibility.pick(real, "24600", "2", runtimePanel, isRuntimePartition = false)
             assertEquals(2, imported.index)
         }
-        if (old != null) {
+    }
+
+    @Test
+    fun olderMultiProjectImageUsesOfflineFallback() {
+        assumeTrue("Missing optional dtbo700.img", oldFile.isFile)
+        val old = requireNotNull(load(oldFile))
+        run {
             // project-id is a multi-cell list in this generation; both cells must be read.
             val eu = DtboCompatibility.profile(old, 1)!!
             assertEquals(listOf(0x6505L, 0x6506L), eu.projectIds)

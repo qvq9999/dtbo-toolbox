@@ -39,6 +39,29 @@ class BootStateTest {
         assertEquals("24600", state.prjname)
         assertEquals("_a", state.slotSuffix)
         assertTrue(state.isUnlockedOrange)
+        assertTrue(state.permitsWrite)
+    }
+
+    @Test
+    fun fallbackCannotSupplyUnlockStateOrSlotForWrites() {
+        val props = spoofedProps + mapOf("ro.boot.verifiedbootstate" to "orange", "ro.boot.vbmeta.device_state" to "unlocked")
+        for (line in realDeviceBootConfig.lines().filterNot { "prjname" in it || "dtbo_idx" in it }) {
+            val state = bootStateFrom(realDeviceBootConfig.replace(line, "")) { props[it] ?: "-" }
+            assertFalse(line, state.permitsWrite)
+        }
+        assertFalse(bootStateFrom(realDeviceBootConfig.replace("_a", "_c")) { "-" }.permitsWrite)
+        assertFalse(bootStateFrom("") { props[it] ?: "-" }.permitsWrite)
+    }
+
+    @Test
+    fun editorHintsAreOptionalForFlashing() {
+        val minimal = realDeviceBootConfig.lines().filterNot { "prjname" in it || "dtbo_idx" in it }.joinToString("\n")
+        val boot = bootStateFrom(minimal) { "-" }
+        assertTrue(boot.permitsWrite)
+        assertEquals("a", boot.bootconfigSlot)
+        assertTrue(bootStateFrom(minimal) { spoofedProps[it] ?: "-" }.permitsWrite)
+        assertTrue(bootStateFrom(realDeviceBootConfig.replace("\"2\"", "\"2,bad\"")) { "-" }.permitsWrite)
+        assertFalse(bootStateFrom(minimal.replace("unlocked", "locked")) { "-" }.permitsWrite)
     }
 
     @Test
@@ -53,7 +76,7 @@ class BootStateTest {
         )
         val state = bootStateFrom(cfg) { props[it] ?: "-" }
         assertFalse(state.isUnlockedOrange)
-        assertEquals("bootconfig", state.source)
+        assertEquals("bootconfig + prop", state.source)
     }
 
     @Test

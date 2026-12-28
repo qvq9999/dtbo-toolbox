@@ -17,6 +17,7 @@ import dev.dtbo.core.TuningProfiles
 import dev.dtbo.core.fdtTreesEqual
 import dev.dtbo.core.DisplayEditor
 import dev.dtbo.core.sha256Hex
+import dev.dtbo.core.beU32
 import dev.dtbo.core.u32s
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -35,6 +36,7 @@ data class DeviceInfo(
     val panelName: String? = null, val bootUnlocked: Boolean = false,
     val batteryType: String? = null, val runtimeVbatUvMv: Int? = null,
     val pcbHwIds: List<Long> = emptyList(),
+    val bootSource: String = "未知",
 )
 
 data class LoadedImage(
@@ -55,6 +57,21 @@ data class PatchPlan(
     /** Hash of the immutable serialized plan, computed once at construction. */
     val sha256: String = sha256Hex(patchedDtbo),
 ) {
+}
+
+/** The image's preselected rate is read-only. Only a different selection is a display edit. */
+internal data class RefreshSelection(val baselineHz: Int, val selectedHz: Int = baselineHz) {
+    constructor(blob: FdtBlob, support: DisplayEditor.RefreshSupport) :
+        this(DisplayEditor.currentRefreshHz(blob, support.targets.firstOrNull()))
+
+    // null preserves the original panel, including any nonstandard timings. 0 requests stock.
+    val editHz: Int? get() = selectedHz.takeUnless { it == baselineHz }
+
+    fun select(hz: Int): RefreshSelection? = when (hz) {
+        0, 120 -> copy(selectedHz = 0)
+        in 121..175 -> copy(selectedHz = hz)
+        else -> null
+    }
 }
 
 object Engine {
@@ -96,12 +113,16 @@ object Engine {
         return !outThread.isAlive && !errThread.isAlive
     }
 
-    private fun exec(args: List<String>, timeoutSec: Long): ShellResult {
+    private fun exec(args: List<String>, timeoutSec: Long, expectedSize: Long? = null): ShellResult {
         val p = try { ProcessBuilder(args).redirectErrorStream(false).start() } catch (e: Exception) {
             return ShellResult(-1, ByteArray(0), e.message ?: e.javaClass.simpleName)
         }
-        val out = ByteArrayOutputStream(); val err = ByteArrayOutputStream()
-        val t1 = Thread { try { p.inputStream.use { it.copyTo(out) } } catch (_: Exception) {} }.apply { isDaemon = true; start() }
+        var out = ByteArray(0)
+        var readFailed = false
+        val err = ByteArrayOutputStream()
+        val t1 = Thread {
+            try { out = p.inputStream.use { readBounded(it, expectedSize) } } catch (_: Exception) { readFailed = true }
+        }.apply { isDaemon = true; start() }
         val t2 = Thread { try { p.errorStream.use { it.copyTo(err) } } catch (_: Exception) {} }.apply { isDaemon = true; start() }
         val done = try { p.waitFor(timeoutSec, TimeUnit.SECONDS) } catch (e: InterruptedException) {
             stopTree(p, args.firstOrNull() == "su")
@@ -112,14 +133,15 @@ object Engine {
         if (!done) {
             stopTree(p, args.firstOrNull() == "su")
             val readersDone = finishReaders(p, t1, t2)
-            val outBytes = if (readersDone) out.toByteArray() else ByteArray(0)
+            val outBytes = if (readersDone) out else ByteArray(0)
             val errText = if (readersDone) err.toString("UTF-8") else "output readers did not stop"
             return ShellResult(-1, outBytes, "timeout after ${timeoutSec}s: $errText")
         }
         if (!finishReaders(p, t1, t2)) {
             return ShellResult(-1, ByteArray(0), "process exited but output readers did not stop")
         }
-        return ShellResult(p.exitValue(), out.toByteArray(), err.toString("UTF-8"))
+        if (readFailed) return ShellResult(-1, ByteArray(0), "输出过大、长度不符或读取不完整")
+        return ShellResult(p.exitValue(), out, err.toString("UTF-8"))
     }
 
     fun sh(cmd: String, timeoutSec: Long = 15): ShellResult = exec(listOf("sh", "-c", cmd), timeoutSec)
@@ -159,7 +181,7 @@ object Engine {
 
     /** Reads authoritative androidboot.* values from bootconfig; props are only a fallback. */
     fun readBootState(): BootState {
-        val text = su("cat /proc/bootconfig 2>/dev/null", 8).text
+        val text = su("cat /proc/bootconfig 2>/dev/null", 8).takeIf { it.ok }?.text.orEmpty()
         val config = parseBootConfigText(text)
         val fallbackNames = buildList {
             if (config["androidboot.verifiedbootstate"].isNullOrBlank()) add("ro.boot.verifiedbootstate")
@@ -178,13 +200,13 @@ object Engine {
     fun probe(): DeviceInfo {
         val root = su("id", 8).text.contains("uid=0")
         val boot = readBootState()
-        val slot = boot.slotSuffix
+        val slot = activeSlotFrom(boot.slotSuffix)?.let { "_$it" }.orEmpty()
         val byName = "/dev/block/by-name/dtbo$slot"
         // One root (or one shell) process for all remaining read-only probes instead of four.
         val probeText = if (root) su(deviceProbeScript(byName, includeBattery = true), 10).text
         else sh(deviceProbeScript(byName, includeBattery = false), 10).text
         val raw = parseDeviceProbeRaw(probeText)
-        val hasPart = raw.hasPart
+        val hasPart = slot.isNotEmpty() && raw.hasPart
         val cmdline = raw.cmdline
         val panel = Regex("(?:^|\\s)msm_drm\\.dsi_display0=([^:\\s]+)").find(cmdline)?.groupValues?.get(1)
         val pcbHw = Regex("PcbVersion-0x([0-9a-fA-F]+)").find(cmdline)?.groupValues?.get(1)?.toLongOrNull(16)
@@ -199,7 +221,7 @@ object Engine {
             dtboDevice = if (hasPart) byName else "", soc = p["ro.soc.model"] ?: "-",
             dtboIdx = boot.dtboIdx,
             panelName = panel,
-            bootUnlocked = root && boot.isUnlockedOrange,
+            bootUnlocked = root && boot.permitsWrite, bootSource = boot.source,
             pcbHwIds = pcbHw,
             batteryType = batteryType,
             runtimeVbatUvMv = runtimeVbatUv,
@@ -207,7 +229,8 @@ object Engine {
     }
 
     /** Read the whole dtbo partition of the current slot through root; returns raw bytes. */
-    fun readPartition(path: String): ShellResult = su("cat '$path'", 180)
+    fun readPartition(path: String, expectedSize: Int? = null): ShellResult =
+        exec(listOf("su", "-c", "cat '$path'"), 180, expectedSize?.toLong())
 
     fun loadFromBytes(name: String, bytes: ByteArray): LoadedImage {
         val hash = sha256Hex(bytes)
@@ -241,7 +264,7 @@ object Engine {
     @JvmOverloads
     fun buildPlan(
         base: LoadedImage, entryIndex: Int, hmbirdOn: Boolean,
-        shutdownTargetMv: Int?, refreshTargetHz: Int, panelName: String?, batteryType: String? = null,
+        shutdownTargetMv: Int?, refreshTargetHz: Int?, panelName: String?, batteryType: String? = null,
         fastCharge: FastChargeConfig? = null,
         profile: TuningProfile? = null,
         extraEntryIndices: List<Int> = emptyList(),
@@ -254,6 +277,21 @@ object Engine {
             throw PlanException("未确认系统版本标尺，拒绝写入快充参数（请先在识别卡片确认底包版本）")
         }
         val targets = (listOf(entryIndex) + extraEntryIndices.filter { it in base.image.entries.indices && it != entryIndex }).distinct()
+        // Callers may pass the preselected rate. Decide once against the original primary
+        // entry so an unrelated edit cannot copy its display settings to different siblings.
+        val refreshEdit = refreshTargetHz?.let { hz ->
+            val original = base.blob(entryIndex)
+            val selection = RefreshSelection(original, refreshSupport(original, panelName)).select(hz)
+                ?: throw IllegalArgumentException("刷新率仅支持 0 或 120–175Hz")
+            selection.editHz
+        }
+        if (!hmbirdOn && shutdownTargetMv == null && refreshEdit == null && fastCharge?.isTouched != true &&
+            base.raw.size >= 32 && base.raw.beU32().toInt() == DtboImage.DTBO_MAGIC
+        ) {
+            val size = base.raw.beU32(4).toInt()
+            val unsigned = if (size == base.raw.size) base.raw else base.raw.copyOf(size)
+            return PatchPlan(entryIndex, unsigned, emptyList(), null, listOf("没有改动，保留原始 DTBO 条目"))
+        }
         // Keep untouched entries and their byte arrays shared with the immutable loaded image.
         // A copy is allocated only when a target actually serializes a changed tree.
         val newEntries = base.image.entries.toMutableList()
@@ -288,13 +326,13 @@ object Engine {
                 )
             }
             checkCancelled()
-            if (refreshTargetHz == 0 || refreshTargetHz == 120) {
+            if (refreshEdit == 0) {
                 DisplayEditor.restoreStock(
                     blob, panelName, changes, autoDiscover = true,
                     restoreBacklightProp = effectiveProfile?.restoreBacklightCheckOnDefault ?: true,
                 )
-            } else {
-                val n = DisplayEditor.overclock(blob, panelName, refreshTargetHz, changes, autoDiscover = true)
+            } else if (refreshEdit != null) {
+                val n = DisplayEditor.overclock(blob, panelName, refreshEdit, changes, autoDiscover = true)
                 if (n == 0) notes.add("屏幕超频仅适配 AB849 P1 A0022 成品面板，当前条目未命中")
             }
             // Byte-exact revert guarantee: when the resulting tree equals the loaded entry's
@@ -317,7 +355,7 @@ object Engine {
         checkCancelled()
         val patched = rebuilt.serialize()
         // sanity: reparse output and verify every untouched entry is byte-identical
-        val check = DtboImage.parse(patched)
+        val check = DtboImage.parse(patched, keepTrailing = false)
         if (check.entries.size != base.image.entries.size) throw PlanException("内部校验失败：条目数量变化")
         for (i in check.entries.indices) {
             checkCancelled()
@@ -325,7 +363,7 @@ object Engine {
                 throw PlanException("内部校验失败：条目 #$i 被意外改动")
             }
         }
-        notes.add("导出/刷入时使用原 AVB 元数据与 AOSP testkey 重签")
+        notes.add(if (base.avb == null) "原镜像无 AVB 尾部，修改版保持无签名" else "导出/刷入时使用原 AVB 元数据与 AOSP testkey 重签")
         return PatchPlan(entryIndex, patched, allChanges, primaryHmbirdScan, notes)
     }
 
@@ -399,44 +437,22 @@ data class FlashResult(
     val backupLocation: String? = null,
 )
 
-/**
- * Accepts any structurally valid DTBO image and turns it into a full-partition payload:
- * an image equal to the partition size is kept as-is, a shorter one is zero-padded, and an
- * image larger than the partition is refused. No AVB footer or signature is required.
- */
-internal fun prepareDtboForPartition(image: ByteArray, partitionSize: Int): ByteArray {
-    DtboImage.parse(image)
-    require(image.size <= partitionSize) { "镜像大小 ${image.size} 字节超过目标分区 $partitionSize 字节，拒绝写入" }
-    return if (image.size == partitionSize) image else image.copyOf(partitionSize)
-}
-
-/**
- * Flash a DTBO image to the current active dtbo slot. Any structurally valid DTBO is accepted;
- * an AVB footer/signature is not required. A shorter image is zero-padded to the partition size
- * and an image larger than the partition is refused.
- * The partition path is derived from [activeSlot]; no caller-selected slot is accepted.
- * Safety chain: root + orange/unlocked + bootconfig slot recheck -> DTBO parse -> read target ->
- * optional configured-location backup (controlled by [saveBackup]) + hash verify -> dd ->
- * full read-back hash compare. [image] is the plan's output or any user-selected DTBO file.
- */
+/** Both raw and generated images must pass the same checks before any backup or write. */
+@Synchronized
 fun flashSignedToPartition(
     context: Context,
     image: ByteArray,
     activeSlot: String,
     saveBackup: Boolean = true,
 ): FlashResult {
+    if (FlashHistory.read(context) != null) return FlashResult(false, "本次开机已经写入，请先重启设备")
     val slot = activeSlotFrom(activeSlot) ?: return FlashResult(false, "当前槽位无效，已拒绝写入")
     val partition = "/dev/block/by-name/dtbo_$slot"
     val root = Engine.su("id", 8).text.contains("uid=0")
     if (!root) return FlashResult(false, "未取得 root 权限")
     val boot = Engine.readBootState()
-    if (!boot.isUnlockedOrange) {
-        return FlashResult(
-            false,
-            "设备 verifiedbootstate=${boot.verifiedBootState} · vbmeta.device_state=${boot.deviceState}（${boot.source}），仅 orange + unlocked 允许刷入，已拒绝写入",
-        )
-    }
-    val bootSlot = activeSlotFrom(boot.slotSuffix)
+    if (!boot.permitsWrite) return FlashResult(false, FLASH_GATE_MESSAGE)
+    val bootSlot = boot.bootconfigSlot
         ?: return FlashResult(false, "无法确认当前槽位，已拒绝写入")
     if (bootSlot != slot) {
         return FlashResult(
@@ -479,7 +495,7 @@ fun flashSignedToPartition(
         val why = r.text.trim().ifEmpty { r.err.trim() }.ifEmpty { "退出码 ${r.exit}，未返回错误输出" }
         return FlashResult(false, "dd 写入失败（退出码 ${r.exit}）：${why.takeLast(240)} · $restoreHint", backup?.backupName, backup?.backupLocation)
     }
-    val back = Engine.readPartition(partition)
+    val back = Engine.readPartition(partition, payload.size)
     if (!back.ok || back.out.isEmpty()) {
         val why = back.err.trim().ifEmpty { "退出码 ${back.exit}，未返回错误输出" }
         return FlashResult(false, "写入完成但回读失败，暂停重启：$why · $restoreHint", backup?.backupName, backup?.backupLocation)
@@ -489,10 +505,11 @@ fun flashSignedToPartition(
         val hint = if (backup != null) "请用备份恢复（$restoreHint）" else "未保存原版备份（设置已关闭）"
         return FlashResult(false, "回读哈希不一致，$hint", backup?.backupName, backup?.backupLocation)
     }
-    val fitNote = if (payload.size == image.size) "" else " · 已补零至分区大小"
+    val recorded = runCatching { FlashHistory.record(context, slot, backup?.backupLocation) }.getOrDefault(false)
+    val warning = if (recorded) "" else " · 重启提醒保存失败，请勿重复刷写"
     return FlashResult(
         true,
-        "已写入 dtbo_${slot} · 回读 SHA-256 一致 · 重启后生效$fitNote · $restoreHint",
+        "已写入 dtbo_${slot} · 回读 SHA-256 一致 · 重启后生效 · $restoreHint$warning",
         backup?.backupName,
         backup?.backupLocation,
     )

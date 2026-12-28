@@ -21,6 +21,9 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 
+internal fun shouldSuppressUpdate(tag: String, ignoredTag: String?, manual: Boolean): Boolean =
+    !manual && tag == ignoredTag
+
 /**
  * Read-only updater against public Gitee/GitHub Releases. No credentials, telemetry or automatic
  * installation: checks the latest release, validates version ordering, checksum and APK signing

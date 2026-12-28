@@ -35,6 +35,7 @@ class DtboImage(
             cursor = FdtBlob.align(cursor + entries[i].dtBytes.size, pageSize)
         }
         val total = cursor
+        if (total !in 1..(64 * 1024 * 1024)) throw DtboException("serialized DTBO exceeds 64 MiB")
         val out = ByteArray(total)
         fun w32(off: Int, v: Long) {
             out[off] = ((v ushr 24) and 0xff).toByte(); out[off + 1] = ((v ushr 16) and 0xff).toByte()
@@ -65,11 +66,14 @@ class DtboImage(
             if (total > bytes.size.toLong() || total < 32) throw DtboException("total_size $total exceeds buffer ${bytes.size}")
             if (count < 1 || count > 512) throw DtboException("unreasonable entry count $count")
             if (pageSize == 0L || pageSize > 1_048_576 || pageSize and (pageSize - 1) != 0L) throw DtboException("bad page_size $pageSize")
-            if (entryOff + count * entrySize > total) throw DtboException("entry table out of range")
+            if (entryOff < headerSize || entryOff + count * entrySize > total) throw DtboException("entry table out of range")
             val entries = ArrayList<DtboEntry>()
+            var expandedBytes = 0L
             for (i in 0 until count.toInt()) {
                 val o = (entryOff + i * entrySize).toInt()
                 val dtSize = bytes.beU32(o); val dtOff = bytes.beU32(o + 4)
+                expandedBytes += dtSize
+                if (expandedBytes > maxOf(total, 64L * 1024 * 1024)) throw DtboException("expanded DTBO exceeds limit")
                 if (dtSize > Int.MAX_VALUE || dtOff + dtSize > total) throw DtboException("entry $i out of range")
                 val dt = bytes.copyOfRange(dtOff.toInt(), (dtOff + dtSize).toInt())
                 val h = FdtBlob.parseHeader(dt)

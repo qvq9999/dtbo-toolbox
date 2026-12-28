@@ -12,6 +12,16 @@ object Changelog {
 
     val history: List<ReleaseNotes> = listOf(
         ReleaseNotes(
+            version = "0.5.3",
+            code = 8,
+            date = "2026-12-28",
+            features = emptyList(),
+            optimizations = listOf(
+                "优化显示模式与刷新率测试界面外观",
+                "优化运行稳定性",
+            ),
+        ),
+        ReleaseNotes(
             version = "0.5.2",
             code = 7,
             date = "2026-12-27",

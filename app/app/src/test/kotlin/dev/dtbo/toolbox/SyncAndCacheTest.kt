@@ -20,7 +20,7 @@ class SyncAndCacheTest {
 
     @Test
     fun loadFromBytesCachesParsedEntriesAndReusesThem() {
-        if (!c16File.isFile) return
+        org.junit.Assume.assumeTrue("Missing fixture: ${c16File.name}", c16File.isFile)
         val img = Engine.loadFromBytes("c16.img", c16File.readBytes())
         assertEquals(img.image.entries.size, img.blobs.size)
         for (i in img.blobs.indices) assertSame("entry #$i blob must be cached", img.blobs[i], img.blob(i))
@@ -30,7 +30,7 @@ class SyncAndCacheTest {
 
     @Test
     fun defaultSyncAppliesAllMaxedOptionsToBothEquivalentEntries() {
-        if (!c16File.isFile) return
+        org.junit.Assume.assumeTrue("Missing fixture: ${c16File.name}", c16File.isFile)
         val img = Engine.loadFromBytes("c16.img", c16File.readBytes())
         val profile = TuningProfiles.C16_PROFILE
         assertTrue("default sync eligibility for #5/#4", EntryEquivalence.equivalent(img.blob(5), img.blob(4)))
@@ -65,7 +65,7 @@ class SyncAndCacheTest {
 
     @Test
     fun nonEquivalentSiblingStillSyncsWhenUserEnables() {
-        if (!c16File.isFile) return
+        org.junit.Assume.assumeTrue("Missing fixture: ${c16File.name}", c16File.isFile)
         val img = Engine.loadFromBytes("c16.img", c16File.readBytes())
         // Simulate a hand-modified entry #5 (e.g. device-exported image with one entry differing).
         val edited = FdtBlob.parse(img.image.entries[5].dtBytes)

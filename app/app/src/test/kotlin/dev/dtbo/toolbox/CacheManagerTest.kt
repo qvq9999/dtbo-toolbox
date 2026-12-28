@@ -52,7 +52,7 @@ class CacheManagerTest {
         assertFalse(File(cache, "session/old.img").exists())
         assertFalse(File(files, "bin").exists())
         assertFalse(File(files, "session").exists())
-        assertFalse(File(files, "backups").exists())
+        assertEquals("backup", File(files, "backups/old.img").readText())
         assertEquals("user-data", File(files, "keep.txt").readText())
         val after = CacheManager.snapshot(cache, files)
         assertEquals(1, after.files)
@@ -68,11 +68,24 @@ class CacheManagerTest {
         val files = temp.newFolder("files2")
         write(File(cache, "session/a.img"), "a")
         write(File(files, "last_signed_dtbo.img"), "signed")
+        write(File(files, "backups/slot_b/old.img"), "only-copy")
         val result = CacheManager.clear(cache, files, null)
+        assertEquals("only-copy", File(files, "backups/slot_b/old.img").readText())
         assertEquals(0, CacheManager.snapshot(cache, files).files)
         assertTrue(result.freedBytes > 0)
         assertFalse(File(cache, "session").exists())
         assertFalse(File(files, "last_signed_dtbo.img").exists())
+    }
+
+    @Test
+    fun taskRemovalDoesNotInterruptStagedFiles() {
+        val cache = temp.newFolder("task")
+        write(File(cache, "session/current.img"), "session")
+        val staged = File(cache, "flash_signed_a_1.img")
+        write(staged, "payload")
+        CacheManager.clearSessions(cache)
+        assertFalse(File(cache, "session").exists())
+        assertEquals("payload", staged.readText())
     }
 
     @Test

@@ -1,14 +1,11 @@
 package dev.dtbo.toolbox
 
 import android.Manifest
-import android.app.Activity
-import android.graphics.BitmapFactory
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -19,7 +16,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -44,38 +40,25 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
@@ -84,8 +67,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -98,15 +79,11 @@ import dev.dtbo.core.Lineage
 import dev.dtbo.core.TuningProfiles
 import dev.dtbo.core.PowerEditor
 import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.withContext
 import io.github.suqi8.coui.kmp.basic.BasicComponent
 import io.github.suqi8.coui.kmp.basic.Button
 import io.github.suqi8.coui.kmp.basic.ButtonDefaults
 import io.github.suqi8.coui.kmp.basic.COUIScrollBehavior
 import io.github.suqi8.coui.kmp.basic.Card
-import io.github.suqi8.coui.kmp.basic.CardDefaults
 import io.github.suqi8.coui.kmp.basic.CardListGroup
 import io.github.suqi8.coui.kmp.basic.Icon
 import io.github.suqi8.coui.kmp.basic.IconButton
@@ -258,6 +235,14 @@ fun AppRoot(state: AppState, initialUri: Uri? = null) {
             ChangelogDialog(state)
             DisplayModeDialog(state)
             RefreshTestDialog(state)
+            state.pendingReplacement?.let { request ->
+                val label = if (request.uri == null) "本机当前槽镜像" else "新镜像"
+                ConfirmTargetSwitch(
+                    TargetSwitch(label) { state.confirmReplacement(request) },
+                    enabled = !state.busy,
+                    onDismiss = state::cancelReplacement,
+                )
+            }
         }
     }
 }
@@ -279,7 +264,7 @@ private fun SectionHeader(title: String, trailing: String? = null) {
 }
 
 @Composable
-private fun IconBubble(icon: ImageVector, tint: Color, size: androidx.compose.ui.unit.Dp = 34.dp, background: Color = tint.copy(alpha = 0.12f)) {
+internal fun IconBubble(icon: ImageVector, tint: Color, size: androidx.compose.ui.unit.Dp = 34.dp, background: Color = tint.copy(alpha = 0.12f)) {
     Box(Modifier.size(size).background(background, CircleShape), contentAlignment = Alignment.Center) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(size * 0.52f), tint = tint)
     }
@@ -304,7 +289,7 @@ private fun HeroPill(text: String, dot: Color? = null) {
 }
 
 @Composable
-private fun ActionButton(text: String, modifier: Modifier = Modifier, enabled: Boolean = true, style: String = "primary", onClick: () -> Unit) {
+internal fun ActionButton(text: String, modifier: Modifier = Modifier, enabled: Boolean = true, style: String = "primary", onClick: () -> Unit) {
     val colors = COUITheme.colorScheme
     val buttonColors = when (style) {
         "primary" -> ButtonDefaults.buttonColorsPrimary()
@@ -660,8 +645,8 @@ private fun ConfirmTargetSwitch(target: TargetSwitch, enabled: Boolean, onDismis
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ActionButton("取消", Modifier.weight(1f), style = "soft", onClick = onDismiss)
                 ActionButton("重置并切换", Modifier.weight(1f), enabled = enabled, style = "danger") {
-                    onDismiss()
                     target.select()
+                    onDismiss()
                 }
             }
         }
@@ -682,12 +667,12 @@ private fun ModifyPage(state: AppState) {
     val isAuto = state.lineageOverride == null
     val committedHz = state.refreshTargetHz
     val committedText = if (committedHz in 121..175) committedHz.toString() else ""
-    val refreshInput = remember(img.sha256, state.selectedEntry, state.activeLineage, committedHz) {
-        mutableStateOf(TextFieldValue(committedText, TextRange(committedText.length)))
+    val refreshInput = remember(state.entryRevision, committedHz) {
+        val initial = state.refreshDraft ?: committedText
+        mutableStateOf(TextFieldValue(initial, TextRange(initial.length)))
     }
     var customField by refreshInput
-    var customFieldDirty by remember(img.sha256, state.selectedEntry, state.activeLineage, committedHz) { mutableStateOf(false) }
-    var pendingSwitch by remember(img.sha256, state.selectedEntry, state.activeLineage) { mutableStateOf<TargetSwitch?>(null) }
+    var pendingSwitch by remember(state.entryRevision) { mutableStateOf<TargetSwitch?>(null) }
     fun requestSwitch(label: String, select: () -> Unit) {
         if (state.hasPendingEdits || customField.text != committedText) {
             pendingSwitch = TargetSwitch(label, select)
@@ -869,15 +854,15 @@ private fun ModifyPage(state: AppState) {
         icon = COUIIcons.ScreenCapture, tint = AccentSky,
         trailing = { Pill(if (state.refreshTargetHz == 0) "默认" else "${state.refreshTargetHz}Hz", if (state.refreshTargetHz == 0) cs.labelSecondary else AccentAmber) },
     ) {
-        var invalidSubmit by remember { mutableStateOf(false) }
+        var wasFocused by remember(state.entryRevision) { mutableStateOf(false) }
+        var invalidSubmit by remember(state.entryRevision) { mutableStateOf(false) }
         val customVal = customField.text.toIntOrNull()
         val customValid = customVal != null && customVal in 121..175
         fun commitCustom(showError: Boolean): Boolean {
             val v = customVal
             return if (v != null && v in 121..175) {
-                if (v != state.refreshTargetHz) state.updateRefreshTarget(v)
+                state.updateRefreshTarget(v)
                 invalidSubmit = false
-                customFieldDirty = false
                 true
             } else {
                 invalidSubmit = showError
@@ -893,7 +878,6 @@ private fun ModifyPage(state: AppState) {
                         val next = if (state.refreshTargetHz == hz && hz != 0) 0 else hz
                         state.updateRefreshTarget(next)
                         customField = TextFieldValue(if (next in 121..175) next.toString() else "")
-                        customFieldDirty = false
                         invalidSubmit = false
                     },
                 )
@@ -907,11 +891,12 @@ private fun ModifyPage(state: AppState) {
                         val digits = raw.text.filter { it.isDigit() }.take(3)
                         val pos = raw.text.take(raw.selection.start.coerceIn(0, raw.text.length)).count { it.isDigit() }.coerceIn(0, digits.length)
                         customField = TextFieldValue(digits, selection = TextRange(pos))
-                        customFieldDirty = true
+                        state.editRefreshDraft(digits)
                         invalidSubmit = false
                     },
                     modifier = Modifier.weight(1f).onFocusChanged { f ->
-                        if (!f.isFocused && customFieldDirty) commitCustom(false)
+                        if (wasFocused && !f.isFocused && state.refreshDraft != null && !state.busy) commitCustom(false)
+                        wasFocused = f.isFocused
                     },
                     label = "自定义 121–175 Hz",
                     singleLine = true,
@@ -1079,10 +1064,10 @@ private fun CloudPage(state: AppState) {
         probe.error != null -> probe.error
         hook == CloudHookStatus.FAILED -> "Hook 加载失败：查看 LSPosed 日志确认具体异常，重启云控应用后可重试。"
         !hookLoaded ->
-            if (probe.processes.isNotEmpty()) "云控进程正在运行但 Hook 未加载：点下方「一键应用并重置云控」会自动停止云控应用并重写配置。"
+            if (probe.processes.isNotEmpty()) "云控进程正在运行但 Hook 未加载。重置云控后请重新打开云控应用。"
             else "作用域已勾选；打开云控应用后 Hook 会自动加载。"
         targets?.any { it.state == "FAILED" } == true -> "云控进程上次热重载失败；重启云控应用后生效。"
-        cacheCode != null && hookCode != null && cacheCode != hookCode -> "云控缓存与 Hook 返回值不一致；点下方按钮重置后同步。"
+        cacheCode != null && hookCode != null && cacheCode != hookCode -> "云控缓存与 Hook 返回值不一致；点下方按钮重新应用。"
         else -> null
     }
 
@@ -1145,7 +1130,7 @@ private fun CloudPage(state: AppState) {
                     style = COUITheme.textStyles.bodyXS,
                     color = if (state.cloudStatusBusy) Color.White.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.9f),
                     modifier = Modifier.clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = !state.cloudStatusBusy) { state.refreshCloudStatus(force = true) }
+                        .clickable(enabled = !state.busy && !state.cloudStatusBusy) { state.refreshCloudStatus(force = true) }
                         .padding(horizontal = 6.dp, vertical = 3.dp),
                 )
             }
@@ -1170,13 +1155,13 @@ private fun CloudPage(state: AppState) {
 
     Spacer(Modifier.height(12.dp))
     ActionButton(
-        text = "一键应用并重置云控",
-        modifier = Modifier.fillMaxWidth(), enabled = !state.busy && CloudCode.isValid(state.cloudSelectedPrjname),
+        text = "清空云控数据并应用机型",
+        modifier = Modifier.fillMaxWidth(), enabled = !state.busy && !state.cloudStatusBusy && CloudCode.isValid(state.cloudSelectedPrjname),
         style = "primary", onClick = { state.applyCloudReset() },
     )
-    Text("写入 LSPosed 配置 → 清空 com.oplus.cosa 数据并写入机型代码 ${state.cloudSelectedPrjname} → 打开云控应用后生效", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+    Text("先停止 com.oplus.cosa，再清空其全部应用数据，最后写入机型 ${state.cloudSelectedPrjname} 的云控配置。重新打开云控应用后生效。", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
     state.cloudMessage?.let {
-        val err = it.contains("失败") || it.contains("未连接") || it.contains("未写入") || it.contains("不可用") || it.contains("未安装")
+        val err = it.contains("失败") || it.contains("未应用") || it.contains("无法") || it.contains("未连接") || it.contains("未写入") || it.contains("不可用") || it.contains("未安装") || it.contains("未清空")
         Text(it, style = COUITheme.textStyles.bodyS, color = if (err) cs.error else cs.primary, modifier = Modifier.padding(top = 6.dp))
     }
 }
@@ -1211,8 +1196,12 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             ActionTile(icon = COUIIcons.Download, title = "原版", subtitle = "${img.raw.size / 1024} KB · 原件", tint = cs.primary, modifier = Modifier.weight(1f), enabled = !state.busy, onClick = { state.exportOriginal() })
             ActionTile(
-                icon = COUIIcons.UploadCloud, title = "修改版", subtitle = if (state.plan?.changes?.isEmpty() != false) "暂无改动" else "${state.changes.size} 项 · 重签",
-        tint = AccentViolet, modifier = Modifier.weight(1f), enabled = !state.busy && !state.planning && state.plan != null && state.changes.isNotEmpty(), onClick = { state.exportPatched() },
+                icon = COUIIcons.UploadCloud, title = "修改版", subtitle = when {
+                    state.plan?.changes?.isEmpty() != false -> "暂无改动"
+                    img.avb == null -> "${state.changes.size} 项 · 无签名"
+                    else -> "${state.changes.size} 项 · 重签"
+                },
+                tint = AccentViolet, modifier = Modifier.weight(1f), enabled = !state.busy && !state.planning && state.plan != null && state.changes.isNotEmpty(), onClick = { state.exportPatched() },
             )
         }
         state.exportMessage?.let {
@@ -1225,12 +1214,7 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
     }
     SectionHeader("刷入 DTBO")
     val activeSlot = state.activeSlot
-    val gate = when {
-        !state.device.rootGranted -> "未取得 root 权限"
-        !state.device.bootUnlocked -> "仅 orange + unlocked 允许刷入"
-        activeSlot == null -> "无法识别当前槽位"
-        else -> null
-    }
+    val gate = state.flashGateError()
     val ready = !state.planning && state.plan != null
     val ext = state.externalFlash
     val pendingReboot = state.flashSucceeded
@@ -1255,19 +1239,21 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
         state.planning -> "正在计算修改结果…"
         gate != null -> "当前设备不可刷入"
         ext != null -> if (state.externalConfirm) "确认写入当前槽 ${activeSlot?.uppercase() ?: "?"}" else "刷入所选镜像"
-        !ready -> "暂无修改项"
+        !ready -> "未选择镜像"
         state.flashConfirm -> "确认写入当前槽 ${activeSlot?.uppercase() ?: "?"}"
         state.changes.isEmpty() -> "刷入当前镜像"
+        img?.avb == null -> "保存无签名镜像"
         else -> "重签并保存镜像"
     }
     val primaryDanger = !pendingReboot && confirming
     val primaryEnabled = if (pendingReboot) !state.busy else !state.busy && !state.planning && gate == null && (ext != null || ready)
     val targetText = activeSlot?.let { "当前槽 ${it.uppercase()} · dtbo_$it" } ?: "当前槽位未识别"
     val sourceText = when {
+        pendingReboot -> "本次开机已写入，重启后生效"
         ext != null -> "外部镜像 · ${ext.name}"
         ready && state.changes.isNotEmpty() -> "当前修改结果 · ${state.changes.size} 项改动"
         ready -> "当前镜像原样 · ${state.image?.raw?.size ?: 0} 字节"
-        else -> "当前修改结果 · 暂无改动"
+        else -> "请选择 DTBO 镜像"
     }
     val backupText = when {
         pendingReboot -> state.lastFlashBackupPath ?: "未保存原版镜像"
@@ -1281,14 +1267,22 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
         trailing = { Pill(statusLabel, statusColor) },
     ) {
         FlashInfoRow("目标", targetText)
+        FlashInfoRow("启动来源", state.device.bootSource)
         FlashInfoRow("来源", sourceText)
-        if (ext != null) {
+        if (ext != null && !pendingReboot) {
             FlashInfoRow("大小", "${ext.bytes.size} 字节")
-            FlashInfoRow("校验", "DTBO 结构通过 · ${ext.entries} 条目")
+            FlashInfoRow("校验", "DTBO 结构通过 · ${ext.entries} 个条目")
             FlashInfoRow("摘要", shortHash(ext.sha256), monospace = true)
         }
         FlashInfoRow("备份", backupText)
-        if (gate != null) FlashInfoRow("状态", gate, valueColor = cs.error)
+        if (!pendingReboot) {
+            Text(
+                "支持无签名 DTBO。小于分区的镜像会在末尾补零。请自行核对机型与固件，不兼容的镜像可能导致设备无法启动。",
+                style = COUITheme.textStyles.bodyXS, color = if (confirming) cs.error else cs.labelSecondary,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+        if (gate != null && !pendingReboot) FlashInfoRow("状态", gate, valueColor = cs.error)
         state.flashMessage?.let {
             Text(
                 it, style = COUITheme.textStyles.bodyS,
@@ -1313,7 +1307,7 @@ private fun FlashPage(state: AppState, onPickFlash: () -> Unit) {
                 )
             } else {
                 ActionButton(
-                    "选择 dtbo.img", modifier = Modifier.weight(1f),
+                    "选择 DTBO 镜像", modifier = Modifier.weight(1f),
                     enabled = !state.busy && !state.planning && !pendingReboot,
                     style = "tonal", onClick = onPickFlash,
                 )
@@ -1465,7 +1459,7 @@ private fun SettingsPage(state: AppState, onPickFolder: () -> Unit) {
         Spacer(Modifier.height(6.dp))
         ActionButton(
             updateButtonLabel, modifier = Modifier.fillMaxWidth(),
-            enabled = !state.busy && state.updateState !is UpdateUiState.Checking,
+            enabled = !state.busy && state.updateState !is UpdateUiState.Checking && state.updateProgress == null,
             style = if (state.updateState is UpdateUiState.Available) "primary" else "soft",
             onClick = { state.checkUpdate(force = true) },
         )
@@ -1689,278 +1683,6 @@ private fun ChangelogDialog(state: AppState) {
                 }
                 Spacer(Modifier.height(14.dp))
                 ActionButton("知道了", modifier = Modifier.fillMaxWidth(), style = "primary", onClick = { state.dismissChangelog() })
-            }
-        }
-    }
-}
-
-// ---- Runtime display mode selector + refresh-rate test --------------------------------------
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is android.content.ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
-
-@Composable
-private fun DisplayModeDialog(state: AppState) {
-    val visible = state.displayModeDialogVisible
-    val cs = COUITheme.colorScheme
-    BackHandler(enabled = visible) { }
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(tween(180)),
-        exit = fadeOut(tween(140)),
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        val scale by animateFloatAsState(
-            targetValue = if (visible) 1f else 0.94f,
-            animationSpec = tween(220, easing = FastOutSlowInEasing),
-            label = "displayModeDialogScale",
-        )
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            // Scrim consumes taps: the window closes only through its explicit close button.
-            Box(
-                modifier = Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.42f))
-                    .pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent().changes.forEach { it.consume() } } } },
-            )
-            Card(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).graphicsLayer { scaleX = scale; scaleY = scale },
-                cornerRadius = 20.dp, insideMargin = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconBubble(COUIIcons.ScreenCapture, AccentSky)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("选择刷新率与分辨率", style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary)
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                val current = state.appliedDisplayOption ?: state.displayModes.firstOrNull { it.modeId == state.currentDisplayModeId }
-                Text(
-                    current?.let { "当前：${it.label}" } ?: "当前：未知",
-                    style = COUITheme.textStyles.bodyM.copy(fontWeight = FontWeight.Medium), color = cs.primary,
-                )
-                Spacer(Modifier.height(6.dp))
-                Column(Modifier.fillMaxWidth().heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-                    if (state.displayModes.isEmpty()) {
-                        Text("未读取到显示模式（部分设备只暴露一个固定模式）。", style = COUITheme.textStyles.bodyS, color = cs.labelSecondary)
-                    }
-                    state.displayModes.forEach { opt ->
-                        val selected = state.appliedDisplayOption?.let { a ->
-                            a.width == opt.width && a.height == opt.height && Math.abs(a.refreshRate - opt.refreshRate) < 0.5f
-                        } ?: (opt.modeId == state.currentDisplayModeId)
-                        Row(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                                .background(if (selected) cs.primary.copy(alpha = 0.12f) else Color.Transparent)
-                                .clickable(enabled = !state.displayBusy) { state.applyDisplayMode(opt) }
-                                .padding(horizontal = 10.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(opt.label, style = COUITheme.textStyles.bodyM, color = if (selected) cs.primary else cs.labelPrimary, modifier = Modifier.weight(1f))
-                            if (selected) Pill("当前", cs.primary) else Text("切换", style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary)
-                        }
-                    }
-                }
-                state.displayMessage?.let { msg ->
-                    val err = msg.startsWith("切换失败") || msg.startsWith("读取")
-                    val warn = msg.startsWith("系统仍") || msg.startsWith("系统未") || msg.startsWith("未能确认")
-                    Text(
-                        msg,
-                        style = COUITheme.textStyles.bodyXS,
-                        color = when {
-                            err -> cs.error
-                            warn -> AccentAmber
-                            else -> cs.primary
-                        },
-                        modifier = Modifier.padding(top = 8.dp),
-                    )
-                }
-                Spacer(Modifier.height(12.dp))
-                ActionButton("关闭", modifier = Modifier.fillMaxWidth(), style = "primary", onClick = { state.dismissDisplayModeDialog() })
-            }
-        }
-    }
-}
-
-private fun DrawScope.drawBladeFan(center: Offset, radius: Float, angleDeg: Float) {
-    drawCircle(
-        brush = Brush.radialGradient(
-            colors = listOf(BrandTealLight.copy(alpha = 0.14f), Color.Transparent),
-            center = center, radius = radius * 1.3f,
-        ),
-        radius = radius * 1.3f, center = center,
-    )
-    drawCircle(color = Color(0xFF1E293B), radius = radius, center = center)
-    drawCircle(color = Color(0xFF64748B).copy(alpha = 0.6f), radius = radius, center = center, style = Stroke(width = 1.dp.toPx()))
-    val bladeD = radius * 1.78f
-    val topLeft = Offset(center.x - bladeD * 0.5f, center.y - bladeD * 0.5f)
-    val bladeSize = androidx.compose.ui.geometry.Size(bladeD, bladeD)
-    for (i in 0 until 5) {
-        drawArc(
-            color = if (i == 0) Color(0xFF2DD4BF) else Color(0xFF8FA8BC),
-            startAngle = angleDeg - 90f + i * 72f,
-            sweepAngle = 44f,
-            useCenter = true,
-            topLeft = topLeft,
-            size = bladeSize,
-        )
-    }
-    drawCircle(color = Color(0xFF0F172A), radius = radius * 0.34f, center = center)
-    drawCircle(color = Color(0xFF94A3B8), radius = radius * 0.34f, center = center, style = Stroke(width = 1.5.dp.toPx()))
-    drawCircle(color = Color(0xFF64748B), radius = radius * 0.18f, center = center)
-}
-
-@Composable
-private fun RefreshTestDialog(state: AppState) {
-    val visible = state.refreshTestDialogVisible
-    val cs = COUITheme.colorScheme
-    val view = LocalView.current
-    var measuredFps by remember { mutableStateOf(0f) }
-    var peakFps by remember { mutableStateOf(0f) }
-    var fanAngle by remember { mutableStateOf(0f) }
-
-    BackHandler(enabled = visible) { }
-    DisposableEffect(visible) {
-        val activity = view.context.findActivity()
-        if (visible) activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose { if (visible) activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
-    }
-    LaunchedEffect(visible) {
-        if (!visible) return@LaunchedEffect
-        measuredFps = 0f
-        peakFps = 0f
-        fanAngle = 0f
-        val dm = view.context.getSystemService(android.hardware.display.DisplayManager::class.java)
-        val stepDeg = 3f
-        val recent = ArrayDeque<Long>()
-        var startNs = 0L
-        var lastFrameNs = 0L
-        var lastRateCheckNs = 0L
-        var lastEarlyNs = 0L
-        var modeHz = 0f
-        var winStartNs = 0L
-        var winCount = 0
-        var winSumNs = 0L
-        while (isActive) {
-            val now = withFrameNanos { it }
-            if (startNs == 0L) {
-                startNs = now
-                winStartNs = now
-            }
-            fanAngle = (fanAngle + stepDeg) % 360f
-
-            if (lastRateCheckNs == 0L || now - lastRateCheckNs >= 500_000_000L) {
-                lastRateCheckNs = now
-                val hz = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.mode?.refreshRate ?: 0f
-                if (modeHz > 0f && kotlin.math.abs(hz - modeHz) > 0.5f) {
-                    winStartNs = now
-                    winCount = 0
-                    winSumNs = 0L
-                    recent.clear()
-                    lastFrameNs = 0L
-                }
-                if (hz > 0f) modeHz = hz
-            }
-
-            if (now < startNs + 200_000_000L) {
-                lastFrameNs = System.nanoTime()
-                winStartNs = now
-            } else {
-                val execNs = System.nanoTime()
-                if (lastFrameNs > 0L) {
-                    val dt = execNs - lastFrameNs
-                    if (dt in 1_000_000L..200_000_000L) {
-                        winCount++
-                        winSumNs += dt
-                        recent.addLast(dt)
-                        if (recent.size > 40) recent.removeFirst()
-                    }
-                }
-                lastFrameNs = execNs
-                if (now - winStartNs >= 1_000_000_000L) {
-                    val w = FpsEstimator.capped(FpsEstimator.windowFps(winCount, winSumNs), modeHz)
-                    if (w > peakFps) peakFps = w
-                    winStartNs = now
-                    winCount = 0
-                    winSumNs = 0L
-                }
-                if (now - lastEarlyNs >= 200_000_000L && recent.size >= 8) {
-                    lastEarlyNs = now
-                    val live = FpsEstimator.capped(FpsEstimator.earlyFps(recent.toList()), modeHz)
-                    if (live > 0f) measuredFps = live
-                }
-            }
-        }
-    }
-
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(tween(180)),
-        exit = fadeOut(tween(140)),
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        val scale by animateFloatAsState(
-            targetValue = if (visible) 1f else 0.94f,
-            animationSpec = tween(220, easing = FastOutSlowInEasing),
-            label = "refreshTestDialogScale",
-        )
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Box(
-                modifier = Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.42f))
-                    .pointerInput(Unit) { awaitPointerEventScope { while (true) { awaitPointerEvent().changes.forEach { it.consume() } } } },
-            )
-            Card(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).graphicsLayer { scaleX = scale; scaleY = scale },
-                cornerRadius = 20.dp, insideMargin = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconBubble(COUIIcons.Refresh, AccentSky)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("刷新率测试", style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold), color = cs.labelPrimary)
-                    }
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(
-                            if (measuredFps > 0f) String.format(java.util.Locale.US, "%.1f Hz", measuredFps) else "-- Hz",
-                            style = COUITheme.textStyles.headlineL.copy(fontWeight = FontWeight.Bold),
-                            color = cs.primary,
-                        )
-                        if (peakFps > 0f) {
-                            Text(
-                                "峰值 ${String.format(java.util.Locale.US, "%.1f", peakFps)}",
-                                style = COUITheme.textStyles.bodyXS, color = cs.labelSecondary,
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-                Box(
-                    Modifier.fillMaxWidth().height(248.dp).clip(RoundedCornerShape(18.dp))
-                        .background(Brush.linearGradient(listOf(Color(0xFF0A1B2C), Color(0xFF103544), Color(0xFF0D2836)))),
-                ) {
-                    Canvas(Modifier.fillMaxSize()) {
-                        drawRoundRect(
-                            color = cs.primary.copy(alpha = 0.45f),
-                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(18.dp.toPx()),
-                            style = Stroke(width = 1.dp.toPx()),
-                        )
-                        drawBladeFan(
-                            center = Offset(size.width * 0.5f, size.height * 0.5f),
-                            radius = size.height * 0.40f,
-                            angleDeg = fanAngle,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                val current = state.displayModes.firstOrNull { it.modeId == state.currentDisplayModeId }
-                Text(
-                    current?.let { "当前显示模式：${it.width}×${it.height}@${formatRefreshRate(it.refreshRate)}" } ?: "当前显示模式：未知",
-                    style = COUITheme.textStyles.bodyS, color = cs.labelSecondary,
-                    modifier = Modifier.fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                )
-                Spacer(Modifier.height(14.dp))
-                ActionButton("关闭", modifier = Modifier.fillMaxWidth(), style = "primary", onClick = { state.dismissRefreshTestDialog() })
             }
         }
     }

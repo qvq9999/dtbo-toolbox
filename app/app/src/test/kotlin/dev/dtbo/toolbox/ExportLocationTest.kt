@@ -5,6 +5,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExportLocationTest {
+    @Test fun cachedExportRequiresCorrectLengthAndContents() {
+        val data = byteArrayOf(1, 2, 3)
+        val hash = dev.dtbo.core.sha256Hex(data)
+        org.junit.Assert.assertTrue(ExportStorage.matchesExport(data.inputStream(), 3, hash))
+        for (changed in listOf(data.copyOf(2), data.copyOf(4), byteArrayOf(1, 2, 4))) {
+            org.junit.Assert.assertFalse(ExportStorage.matchesExport(changed.inputStream(), 3, hash))
+        }
+    }
+
     @Test
     fun sanitizeStripsDirectoriesAndNul() {
         assertEquals("dtbo.img", ExportNaming.sanitize("../../dtbo.img"))

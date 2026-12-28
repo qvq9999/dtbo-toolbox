@@ -12,7 +12,11 @@ data class BootState(
     val prjname: String,
     val slotSuffix: String,
     val source: String,
+    val bootconfigSlot: String?,
 ) {
+    // Properties are useful for the overview but cannot authorize a partition write.
+    val permitsWrite: Boolean get() = source == "bootconfig" && isUnlockedOrange && bootconfigSlot != null
+
     val isUnlockedOrange: Boolean
         get() = verifiedBootState.equals("orange", ignoreCase = true) &&
             deviceState.equals("unlocked", ignoreCase = true)
@@ -54,14 +58,21 @@ internal fun bootStateFrom(bootConfigText: String, prop: (String) -> String): Bo
             "0" -> "unlocked"
             else -> "unknown"
         }
-    val fromBootConfig = !cfg["androidboot.verifiedbootstate"].isNullOrBlank() ||
-        !cfg["androidboot.vbmeta.device_state"].isNullOrBlank()
+    // Only the unlock state and active slot determine the source shown on the flash page.
+    // Project and entry hints are optional and used solely for selecting a tree in the editor.
+    val fields = listOf("verifiedbootstate", "vbmeta.device_state", "slot_suffix")
+    val source = when (fields.count { !cfg["androidboot.$it"].isNullOrBlank() }) {
+        fields.size -> "bootconfig"
+        0 -> "prop"
+        else -> "bootconfig + prop"
+    }
     return BootState(
         verifiedBootState = verified,
         deviceState = deviceState,
         dtboIdx = pick("androidboot.dtbo_idx", "ro.boot.dtbo_idx"),
         prjname = pick("androidboot.prjname", "ro.boot.prjname"),
         slotSuffix = pick("androidboot.slot_suffix", "ro.boot.slot_suffix"),
-        source = if (fromBootConfig) "bootconfig" else "prop",
+        source = source,
+        bootconfigSlot = activeSlotFrom(cfg["androidboot.slot_suffix"]),
     )
 }

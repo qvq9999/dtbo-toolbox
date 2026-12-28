@@ -24,6 +24,7 @@ object AvbSigner {
         val partitionSize: Long, val originalImageSize: Long, val partitionName: String,
         val hashAlgorithm: String, val saltHex: String, val algorithm: String,
         val rollbackIndex: Long, val release: String, val props: List<String>,
+        val hashImageSize: Long,
     )
 
     class SignException(message: String) : Exception(message)
@@ -41,16 +42,24 @@ object AvbSigner {
             .findAll(t)
             .map { "${it.groupValues[1]}:${it.groupValues[2]}" }
             .toList()
+        val descriptors = Regex("""(?m)^\s*Hash descriptor:\s*$""").findAll(t).count()
+        if (descriptors != 1) throw SignException("需要唯一的 DTBO 哈希描述符")
+        val hashAlgorithm = need("""^\s+Hash Algorithm:\s+(\S+)""")
+        val digest = need("""^\s+Digest:[ \t]+([0-9a-fA-F]+)[ \t]*$""")
+        if (hashAlgorithm !in setOf("sha256", "sha512") || digest.length != if (hashAlgorithm == "sha256") 64 else 128) {
+            throw SignException("AVB 哈希描述符不完整")
+        }
         return AvbInfo(
             partitionSize = need("^Image size:\\s*(\\d+)").toLong(),
             originalImageSize = need("^Original image size:\\s*(\\d+)").toLong(),
             partitionName = need("Partition Name:\\s+(\\S+)"),
-            hashAlgorithm = need("Hash Algorithm:\\s+(\\S+)"),
+            hashAlgorithm = hashAlgorithm,
             saltHex = need("Salt:\\s+([0-9a-fA-F]+)"),
             algorithm = need("^Algorithm:\\s+(\\S+)"),
             rollbackIndex = need("^Rollback Index:\\s*(-?\\d+)").toLong(),
             release = need("Release String:\\s+'([^']*)'"),
             props = props,
+            hashImageSize = need("^\\s+Image Size:\\s+(\\d+)").toLong(),
         )
     }
 
@@ -149,6 +158,7 @@ object AvbSigner {
 
     fun readInfo(context: Context, rawImage: ByteArray): AvbInfo {
         val info = inspect(context, rawImage)
+        checkDtboSignatureMetadata(rawImage, info)
         if (info.algorithm != "SHA256_RSA4096") {
             throw SignException("原镜像算法 ${info.algorithm} 与内置 AOSP RSA4096 testkey 不匹配")
         }

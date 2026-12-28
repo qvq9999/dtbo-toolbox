@@ -46,6 +46,21 @@ object ExportStorage {
         val displayLocation: String get() = "$locationLabel/$displayName"
     }
 
+    /** A previous export can be deleted or overwritten outside the app. */
+    internal fun stillSaved(context: Context, saved: ExportResult, location: ExportLocation): Boolean = try {
+        val resolver = context.contentResolver
+        val uri = saved.uri
+        val sameName = if (uri.scheme == "file") uri.lastPathSegment == saved.displayName
+            else queryDisplayName(resolver, uri) == saved.displayName
+        sameName && saved.locationLabel == location.displayLabel && isAccessValid(context, location) &&
+            resolver.openInputStream(uri)?.use { matchesExport(it, saved.size, saved.sha256) } == true
+    } catch (_: Exception) {
+        false
+    }
+
+    internal fun matchesExport(input: InputStream, size: Int, sha: String): Boolean =
+        sha256Hex(input, size) == sha
+
     fun load(context: Context): ExportLocation {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val treeUri = prefs.getString(KEY_TREE_URI, null)?.takeIf { it.isNotBlank() }
@@ -241,14 +256,18 @@ object ExportStorage {
             if (c.moveToFirst()) c.getString(0) else null
         }
 
-    private fun sha256Hex(input: InputStream): String {
+    private fun sha256Hex(input: InputStream, expectedSize: Int? = null): String {
+        var total = 0L
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(256 * 1024)
         while (true) {
             val read = input.read(buffer)
             if (read < 0) break
+            total += read
+            if (expectedSize != null && total > expectedSize) return ""
             if (read > 0) digest.update(buffer, 0, read)
         }
+        if (expectedSize != null && total != expectedSize.toLong()) return ""
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 

@@ -35,6 +35,13 @@ class AvbSignerTest {
     """.trimIndent()
 
     @Test
+    fun rejectsMissingDigestAndAmbiguousDescriptors() {
+        for (bad in listOf(infoText.replace("Digest:", "Missing:"), infoText + "\n    Hash descriptor:")) {
+            org.junit.Assert.assertThrows(AvbSigner.SignException::class.java) { AvbSigner.parseInfo(bad) }
+        }
+    }
+
+    @Test
     fun parsesOriginalAvbMetadata() {
         val info = AvbSigner.parseInfo(infoText)
         assertEquals(25165824L, info.partitionSize)

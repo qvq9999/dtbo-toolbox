@@ -14,6 +14,8 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.dtbo.core.Change
@@ -44,11 +46,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.io.IOException
-import java.io.InputStream
 import java.util.Locale
 import java.util.UUID
 
@@ -86,7 +85,6 @@ data class ExternalFlash(
 /** One runtime display mode exposed by the panel (resolution + refresh rate). */
 data class DisplayModeOption(
     val modeId: Int,
-    val sfModeId: Int,
     val width: Int,
     val height: Int,
     val refreshRate: Float,
@@ -105,7 +103,7 @@ private data class EntryDerived(
     val refreshSupport: DisplayEditor.RefreshSupport,
     val fastChargeSupported: Boolean,
     val fastChargeConfig: FastChargeConfig,
-    val refreshHz: Int,
+    val refresh: RefreshSelection,
     val shutdownBaselineMv: Int?,
     val siblingCandidates: List<Int>,
     val siblingSyncEligible: Boolean,
@@ -118,7 +116,7 @@ private data class PlanRequest(
     val entry: Int,
     val hmbird: Boolean,
     val shutdown: Int?,
-    val refresh: Int,
+    val refresh: Int?,
     val panel: String?,
     val battery: String?,
     val fastCharge: FastChargeConfig?,
@@ -134,6 +132,12 @@ sealed class UpdateUiState {
     data class Error(val message: String) : UpdateUiState()
 }
 
+/** Shared by entry changes, the file picker, ACTION_VIEW and reading the current slot. */
+internal fun hasImageEdits(
+    hmbird: Boolean, shutdown: Boolean, refresh: RefreshSelection, draft: String?,
+    charge: FastChargeConfig, baseline: FastChargeConfig,
+): Boolean = hmbird || shutdown || refresh.editHz != null || draft != null || charge != baseline
+
 class AppState(val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val operationMutex = Mutex()
@@ -147,15 +151,15 @@ class AppState(val context: Context) {
     private var confirmedExternalSha: String? = null
     private var confirmedExternalSlot: String? = null
     private var confirmedExternalBackup: Boolean? = null
-    private var signedSavedResult: ExportStorage.ExportResult? = null
-    private var shutdownBaseline by mutableStateOf(3000)
+    private var patchedSavedResult: ExportStorage.ExportResult? = null
+    private var shutdownBaseline by mutableIntStateOf(3000)
     private var pendingSavedState: Bundle? = null
     @Volatile private var sessionToken: String? = null
     private val sessionCacheLock = Any()
     private var cacheStatsRequest = 0L
     var initialized: Boolean = false
         private set
-    var selectedTab by mutableStateOf(0)
+    var selectedTab by mutableIntStateOf(0)
     val pageScrollPositions = mutableStateMapOf<Int, Int>()
     private val pageScrollStates = mutableMapOf<Int, ScrollState>()
 
@@ -169,14 +173,24 @@ class AppState(val context: Context) {
     var planning by mutableStateOf(false)
     var image by mutableStateOf<LoadedImage?>(null)
     var entrySummaries by mutableStateOf<List<String>>(emptyList())
-    var selectedEntry by mutableStateOf(0)
+    var selectedEntry by mutableIntStateOf(0)
     var autoTargetReason by mutableStateOf("")
     var hmbirdOn by mutableStateOf(false)
-    var shutdownTarget by mutableStateOf(3000)
+    var shutdownTarget by mutableIntStateOf(3000)
     private var shutdownTouched by mutableStateOf(false)
     val shutdownBaseMv: Int get() = shutdownBaseline
     val shutdownIsTouched: Boolean get() = shutdownTouched
-    var refreshTargetHz by mutableStateOf(0)
+    private var refreshSelection by mutableStateOf(RefreshSelection(0))
+    val refreshTargetHz: Int get() = refreshSelection.selectedHz
+    var refreshDraft by mutableStateOf<String?>(null)
+        private set
+    var entryRevision by mutableLongStateOf(0L)
+        private set
+    fun editRefreshDraft(text: String) {
+        refreshDraft = text.takeUnless { it == refreshTargetHz.takeIf { hz -> hz > 0 }?.toString().orEmpty() }
+    }
+    var pendingReplacement by mutableStateOf<ImageReplacement?>(null)
+        private set
     var fastChargeConfig by mutableStateOf(FastChargeConfig())
         private set
     /** Levels already present in the loaded image; user selections are applied relative to this. */
@@ -192,7 +206,7 @@ class AppState(val context: Context) {
     var siblingSyncEligible by mutableStateOf(true)
         private set
     /** null = follow automatic default (ON when equivalent, OFF when variants differ); explicit Boolean = user choice. */
-    private var siblingSyncUserChoice: Boolean? = null
+    private var siblingSyncUserChoice by mutableStateOf<Boolean?>(null)
     val syncSiblingEntries: Boolean get() = effectiveSiblingSync(siblingSyncEligible, siblingSyncUserChoice)
     var siblingEntryCandidates by mutableStateOf<List<Int>>(emptyList())
         private set
@@ -204,7 +218,7 @@ class AppState(val context: Context) {
 
     /** True while the controls describe a change relative to the loaded image snapshot. */
     val hasPendingEdits: Boolean
-        get() = hmbirdOn || shutdownTouched || refreshTargetHz != 0 || fastChargeConfig != fastChargeBaseline
+        get() = hasImageEdits(hmbirdOn, shutdownTouched, refreshSelection, refreshDraft, fastChargeConfig, fastChargeBaseline)
 
     /** Number of items the USER changed relative to the loaded image snapshot (not baseline non-zero count). */
     val fastChargeUserDeltaCount: Int
@@ -219,13 +233,18 @@ class AppState(val context: Context) {
     // Runtime display-mode selector + refresh-rate test (overview quick actions).
     var displayModes by mutableStateOf<List<DisplayModeOption>>(emptyList())
         private set
-    var currentDisplayModeId by mutableStateOf(-1)
+    var currentDisplayModeId by mutableIntStateOf(-1)
         private set
     var displayMessage by mutableStateOf<String?>(null)
         private set
-    var displayBusy by mutableStateOf(false)
+    var loadingDisplayModes by mutableStateOf(false)
         private set
-    var appliedDisplayOption by mutableStateOf<DisplayModeOption?>(null)
+    var switchingDisplayMode by mutableStateOf<DisplayModeOption?>(null)
+        private set
+    var restoringDisplay by mutableStateOf(false)
+        private set
+    private val displayPrefs = context.getSharedPreferences("display_restore", Context.MODE_PRIVATE)
+    var canRestoreDisplay by mutableStateOf(displayPrefs.contains("original"))
         private set
     var displayModeDialogVisible by mutableStateOf(false)
         private set
@@ -261,13 +280,14 @@ class AppState(val context: Context) {
     var flashMessageIsError by mutableStateOf(false)
         private set
     /** True after a verified dtbo write; the primary action stays "reboot" until the device restarts. */
-    var flashSucceeded by mutableStateOf(false)
+    private val previousFlash = FlashHistory.read(context)
+    var flashSucceeded by mutableStateOf(previousFlash != null)
         private set
-    var lastFlashBackupPath by mutableStateOf<String?>(null)
+    var lastFlashBackupPath by mutableStateOf(previousFlash?.backup)
         private set
     var exportMessage by mutableStateOf<String?>(null)
     var exportMessageIsError by mutableStateOf(false)
-    var storagePermissionRequest by mutableStateOf(0)
+    var storagePermissionRequest by mutableIntStateOf(0)
     private var afterStoragePermission: (() -> Unit)? = null
 
     // Settings
@@ -275,9 +295,9 @@ class AppState(val context: Context) {
         private set
     var exportLocationValid by mutableStateOf(ExportStorage.isAccessValid(context, exportLocation))
         private set
-    var cacheBytes by mutableStateOf(0L)
+    var cacheBytes by mutableLongStateOf(0L)
         private set
-    var cacheFiles by mutableStateOf(0)
+    var cacheFiles by mutableIntStateOf(0)
         private set
     var backupBeforeFlash by mutableStateOf(AppSettings.backupBeforeFlash(context))
         private set
@@ -303,7 +323,7 @@ class AppState(val context: Context) {
         private set
     var cloudStatusBusy by mutableStateOf(false)
         private set
-    var cloudStatusAt by mutableStateOf(0L)
+    var cloudStatusAt by mutableLongStateOf(0L)
         private set
     private var cloudRefreshQueued = false
     private var cloudAutoProbed = false
@@ -319,6 +339,7 @@ class AppState(val context: Context) {
     }
 
     init {
+        previousFlash?.let { setFlashMessage("本次开机已写入槽 ${it.slot.uppercase()}，请重启后再操作") }
         LsposedBridge.addObserver(cloudServiceObserver)
     }
 
@@ -359,7 +380,7 @@ class AppState(val context: Context) {
         confirmedExternalSha = null
         confirmedExternalSlot = null
         confirmedExternalBackup = null
-        if (clearMessage) setFlashMessage(null, false)
+        if (clearMessage && !flashSucceeded) setFlashMessage(null, false)
     }
 
     private fun setFlashMessage(message: String?, isError: Boolean = false) {
@@ -370,7 +391,7 @@ class AppState(val context: Context) {
     private fun invalidateSignedArtifacts(clearMessages: Boolean = true) {
         signedImage = null
         signedInfo = null
-        signedSavedResult = null
+        patchedSavedResult = null
         resetWriteConfirmations(clearMessage = clearMessages)
         if (clearMessages) {
             exportMessage = null
@@ -433,7 +454,7 @@ class AppState(val context: Context) {
                 false
             }
             if (initialUri != null) {
-                importUriInternal(initialUri)
+                requestReplacement(ImageReplacement(initialUri))
             } else {
                 status = if (restored) "已恢复上次会话 · 条目 #$selectedEntry"
                 else if (device.rootGranted) "Root 已连接 · 当前槽 ${currentSlotLetter.uppercase()}" else "未取得 root · 可离线导入镜像"
@@ -460,55 +481,65 @@ class AppState(val context: Context) {
         if (selectedTab == 2) refreshCloudStatusOnce()
     }
 
-    fun readDeviceDtbo() = io {
+    class ImageReplacement(val uri: Uri?)
+
+    fun readDeviceDtbo() = io { requestReplacement(ImageReplacement(null)) }
+    fun importUri(uri: Uri) = io { requestReplacement(ImageReplacement(uri)) }
+
+    private suspend fun requestReplacement(request: ImageReplacement) {
+        // Check inside the operation mutex, including ACTION_VIEW arriving during startup.
+        if (image != null && hasPendingEdits) {
+            pendingReplacement = request
+        } else {
+            pendingReplacement = null
+            replaceImage(request)
+        }
+    }
+
+    fun cancelReplacement() { pendingReplacement = null }
+
+    fun confirmReplacement(request: ImageReplacement) {
+        if (busy || pendingReplacement !== request) return
+        pendingReplacement = null
+        io { replaceImage(request) }
+    }
+
+    private suspend fun replaceImage(request: ImageReplacement) {
+        request.uri?.let { return importUriInternal(it) }
         val path = device.dtboDevice
-        if (path.isEmpty()) { status = "未找到 dtbo 分区"; return@io }
+        if (path.isEmpty()) { status = "未找到 dtbo 分区"; return }
         status = "正在读取当前槽 dtbo…"
         val r = withContext(Dispatchers.IO) { Engine.readPartition(path) }
-        if (!r.ok || r.out.isEmpty()) { status = "读取失败"; log("读取 $path 失败 ${r.err.take(120)}"); return@io }
+        if (!r.ok || r.out.isEmpty()) { status = "读取失败"; log("读取 $path 失败 ${r.err.take(120)}"); return }
         val loaded = withContext(Dispatchers.IO) { Engine.loadFromBytes("partition:$path", r.out) }
         adoptImage(loaded)
         status = "已读取当前槽 DTBO · ${loaded.image.entries.size} 个条目"
         log("读取当前槽 DTBO 成功 · ${loaded.image.entries.size} 条目 · ${loaded.raw.size} 字节")
     }
 
-    private fun readUriBytes(uri: Uri, limit: Long = MAX_IMAGE_BYTES): ByteArray {
+    private fun readUriBytes(uri: Uri): ByteArray {
         if (uri.scheme == "file") {
-            val file = File(uri.path ?: throw IllegalStateException("empty file uri"))
-            if (file.length() > limit) throw IOException("镜像超过 ${limit / 1024 / 1024} MiB 上限")
-            return file.inputStream().use { readLimited(it, limit) }
+            val file = File(requireNotNull(uri.path))
+            return file.inputStream().use { readBounded(it, file.length()) }
         }
-        val input = context.contentResolver.openInputStream(uri) ?: throw IllegalStateException("无法打开文件")
-        return input.use { readLimited(it, limit) }
-    }
-
-    private fun readLimited(input: InputStream, limit: Long): ByteArray {
-        val out = ByteArrayOutputStream()
-        val buffer = ByteArray(64 * 1024)
-        var total = 0L
-        while (true) {
-            val read = input.read(buffer)
-            if (read < 0) break
-            if (read == 0) continue
-            total += read
-            if (total > limit) throw IOException("镜像超过 ${limit / 1024 / 1024} MiB 上限")
-            out.write(buffer, 0, read)
+        val descriptor = context.contentResolver.openAssetFileDescriptor(uri, "r")
+            ?: throw IllegalStateException("无法打开文件")
+        return descriptor.use { asset ->
+            val size = asset.length.takeIf { it > 0 }
+            asset.createInputStream().use { readBounded(it, size) }
         }
-        return out.toByteArray()
     }
 
     private suspend fun importUriInternal(uri: Uri) {
         status = "正在导入镜像…"
-        if (device.model == "-") device = withContext(Dispatchers.IO) { Engine.probe() }
+        if (device.model == "-") probeDeviceIntoState()
         val bytes = withContext(Dispatchers.IO) { readUriBytes(uri) }
-        val name = uri.lastPathSegment ?: "imported.img"
+        val name = (uri.lastPathSegment ?: "imported.img").removePrefix("partition:")
         val loaded = withContext(Dispatchers.IO) { Engine.loadFromBytes(name, bytes) }
         adoptImage(loaded)
         status = "已导入 $name · ${loaded.image.entries.size} 个条目"
         log("导入 $name · ${loaded.image.entries.size} 个条目")
     }
-
-    fun importUri(uri: Uri) = io { importUriInternal(uri) }
 
     /** Reads the selected image's own project/hardware/panel data; imported images are not assumed to be the runtime partition. */
     private suspend fun autoPickEntry(loaded: LoadedImage): Pair<Int, String> {
@@ -530,20 +561,20 @@ class AppState(val context: Context) {
         // A cache write is intentionally asynchronous. Serialize cleanup with that write so an
         // old import cannot recreate a session image after the task has been removed.
         synchronized(sessionCacheLock) {
-            runCatching { CacheManager.clear(context.cacheDir, context.filesDir, null) }
+            runCatching { CacheManager.clearSessions(context.cacheDir) }
         }
     }
 
     /** Called only when the task really finishes (Back or removal from recents), not on backgrounding. */
     fun disposeForTaskRemoval() {
         LsposedBridge.removeObserver(cloudServiceObserver)
-        clearSessionCacheNow()
+        sessionToken = null
         scope.cancel()
+        clearSessionCacheNow()
     }
 
     private fun purgeLegacyPersistentSession() {
         runCatching { File(context.filesDir, "session").deleteRecursively() }
-        runCatching { File(context.filesDir, "backups").deleteRecursively() }
         runCatching { File(context.filesDir, "last_signed_dtbo.img").delete() }
         runCatching { context.deleteSharedPreferences("dtbo_session") }
     }
@@ -594,7 +625,10 @@ class AppState(val context: Context) {
         outState.putBoolean(KEY_BUNDLE_HMBIRD, hmbirdOn)
         outState.putInt(KEY_BUNDLE_SHUTDOWN, shutdownTarget)
         outState.putBoolean(KEY_BUNDLE_SHUTDOWN_TOUCHED, shutdownTouched)
-        outState.putInt(KEY_BUNDLE_REFRESH, refreshTargetHz)
+        outState.remove(KEY_BUNDLE_REFRESH)
+        outState.remove(KEY_BUNDLE_DRAFT)
+        refreshSelection.editHz?.let { outState.putInt(KEY_BUNDLE_REFRESH, it) }
+        refreshDraft?.let { outState.putString(KEY_BUNDLE_DRAFT, it) }
         outState.putString(KEY_BUNDLE_FAST_VALUES, fastChargeConfig.values.entries.joinToString(",") { "${it.key}:${it.value}" })
         outState.putString(KEY_BUNDLE_FAST_TOGGLES, fastChargeConfig.toggles.filterValues { it }.keys.joinToString(","))
         outState.putString(KEY_BUNDLE_FAST_RESTORE, fastChargeConfig.restoreToggles.joinToString(","))
@@ -613,7 +647,7 @@ class AppState(val context: Context) {
         val source = saved.getString(KEY_BUNDLE_SOURCE, "saved.img") ?: "saved.img"
         val loaded = try {
             withContext(Dispatchers.IO) {
-                val bytes = dst.readBytes()
+                val bytes = dst.inputStream().use { readBounded(it, dst.length()) }
                 if (expectedSha != null && sha256Hex(bytes) != expectedSha) throw IllegalStateException("保存的镜像哈希不一致")
                 Engine.loadFromBytes(source, bytes)
             }
@@ -629,20 +663,19 @@ class AppState(val context: Context) {
     }
 
     private suspend fun adoptImage(loaded: LoadedImage, restored: Bundle? = null) {
+        val (picked, pickedReason) = autoPickEntry(loaded)
+        val index = restored?.getInt(KEY_BUNDLE_ENTRY, picked)?.takeIf { it in loaded.image.entries.indices } ?: picked
+        val override = restored?.getString(KEY_BUNDLE_LINEAGE_OVERRIDE)?.let { runCatching { Lineage.valueOf(it) }.getOrNull() }
+        val profile = TuningProfiles.forLineage(override ?: loaded.assessment?.lineage)
+        val summaries = withContext(Dispatchers.IO) { loaded.image.entries.indices.map { Engine.entrySummary(loaded, it) } }
+        // Finish parsing before discarding any part of the previous editing session.
+        val derived = deriveEntry(loaded, index, profile)
         cancelPlanWork()
         plan = null
         changes = emptyList()
         notes = emptyList()
         planError = null
-        thresholds = emptyList()
-        hmbirdScan = null
-        refreshSupport = DisplayEditor.RefreshSupport(null, false, false, false)
-        fastChargeSupported = false
-        fastChargeConfig = FastChargeConfig()
-        fastChargeBaseline = FastChargeConfig()
-        lineageOverride = if (restored != null) {
-            restored.getString(KEY_BUNDLE_LINEAGE_OVERRIDE, null)?.let { runCatching { Lineage.valueOf(it) }.getOrNull() }
-        } else null
+        lineageOverride = override
         siblingSyncUserChoice = restored?.let { saved ->
             if (saved.containsKey(KEY_BUNDLE_SYNC_SIBLINGS_CHOICE)) {
                 when (saved.getString(KEY_BUNDLE_SYNC_SIBLINGS_CHOICE)) {
@@ -656,17 +689,11 @@ class AppState(val context: Context) {
         avbInfo = null
         invalidateSignedArtifacts()
         image = loaded
-        val (picked, pickedReason) = autoPickEntry(loaded)
-        if (restored != null) {
-            selectedEntry = restored.getInt(KEY_BUNDLE_ENTRY, picked).takeIf { it in loaded.image.entries.indices } ?: picked
-            autoTargetReason = restored.getString(KEY_BUNDLE_REASON, pickedReason)?.takeIf { it.isNotBlank() } ?: pickedReason
-        } else {
-            selectedEntry = picked
-            autoTargetReason = pickedReason
-        }
+        selectedEntry = index
+        autoTargetReason = restored?.getString(KEY_BUNDLE_REASON)?.takeIf { it.isNotBlank() } ?: pickedReason
         externalFlash = null
-        entrySummaries = withContext(Dispatchers.IO) { loaded.image.entries.indices.map { Engine.entrySummary(loaded, it) } }
-        refreshEntry(restored)
+        entrySummaries = summaries
+        publishEntry(derived, restored)
         if (restored == null) {
             val token = UUID.randomUUID().toString()
             sessionToken = token
@@ -674,14 +701,11 @@ class AppState(val context: Context) {
         }
     }
 
-    private suspend fun refreshEntry(restored: Bundle? = null) {
-        val img = image ?: return
-        val idx = selectedEntry.coerceIn(0, img.image.entries.size - 1)
+    private suspend fun deriveEntry(img: LoadedImage, idx: Int, profileForEntry: TuningProfile?): EntryDerived {
         val panelName = device.panelName
         // Derive everything off the main thread first, then publish one coherent snapshot. A
         // failure cannot leave half of the previous image's capabilities next to the new image.
-        val profileForEntry = TuningProfiles.forLineage(lineageOverride ?: img.assessment?.lineage)
-        val derived = withContext(Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             val blob = Engine.inspectEntry(img, idx)
             val support = Engine.refreshSupport(blob, panelName)
             val ds = profileForEntry?.dataset
@@ -693,22 +717,29 @@ class AppState(val context: Context) {
             }
             val eligible = siblings.isNotEmpty() && siblings.all { EntryEquivalence.equivalent(selectedBlob, img.blob(it)) }
             EntryDerived(
-            thresholds = Engine.thresholds(blob),
-            hmbirdScan = Engine.hmbirdScan(blob),
-            refreshSupport = support,
-            fastChargeSupported = fastSupported,
-            fastChargeConfig = if (fastSupported) FastChargeEditor.detectConfig(blob, ds) else FastChargeConfig(),
-            refreshHz = if (support.found && support.whitelisted) DisplayEditor.currentRefreshHz(blob, support.targets.firstOrNull() ?: panelName) else 0,
-            shutdownBaselineMv = PowerEditor.currentShutdownMv(blob),
-            siblingCandidates = siblings,
-            siblingSyncEligible = eligible,
-        )
+                thresholds = Engine.thresholds(blob),
+                hmbirdScan = Engine.hmbirdScan(blob),
+                refreshSupport = support,
+                fastChargeSupported = fastSupported,
+                fastChargeConfig = if (fastSupported) FastChargeEditor.detectConfig(blob, ds) else FastChargeConfig(),
+                refresh = RefreshSelection(blob, support),
+                shutdownBaselineMv = PowerEditor.currentShutdownMv(blob),
+                siblingCandidates = siblings,
+                siblingSyncEligible = eligible,
+            )
         }
+    }
+
+    private fun publishEntry(derived: EntryDerived, restored: Bundle? = null) {
+        val idx = selectedEntry
+        val profileForEntry = activeProfile
+        entryRevision++
+        refreshDraft = restored?.getString(KEY_BUNDLE_DRAFT)
         thresholds = derived.thresholds
         hmbirdScan = derived.hmbirdScan
         refreshSupport = derived.refreshSupport
         hmbirdOn = false
-        refreshTargetHz = derived.refreshHz
+        refreshSelection = derived.refresh
         fastChargeBaseline = derived.fastChargeConfig
         fastChargeConfig = derived.fastChargeConfig
         fastChargeSupported = derived.fastChargeSupported
@@ -729,7 +760,10 @@ class AppState(val context: Context) {
                 .coerceIn(PowerEditor.SHUTDOWN_MIN_MV, PowerEditor.SHUTDOWN_MAX_MV)
             shutdownTouched = restored.getBoolean(KEY_BUNDLE_SHUTDOWN_TOUCHED, shutdownTarget != shutdownBaseline)
             val canOc = refreshSupport.found && refreshSupport.has120 && refreshSupport.whitelisted
-            refreshTargetHz = restored.getInt(KEY_BUNDLE_REFRESH, 0).takeIf { it in 120..175 && canOc }?.takeIf { it != 120 } ?: 0
+            if (canOc) {
+                // Older bundles saved the preselection too. Compare it to this entry's rate.
+                refreshSelection = derived.refresh.select(restored.getInt(KEY_BUNDLE_REFRESH, -1)) ?: derived.refresh
+            }
             val ds = profileForEntry?.dataset
             if (ds != null) {
                 val rawValues = HashMap<String, Int>()
@@ -775,7 +809,7 @@ class AppState(val context: Context) {
         val entry = selectedEntry
         val hmbird = hmbirdOn
         val shutdown = shutdownTarget.takeIf { shutdownTouched }
-        val refresh = refreshTargetHz
+        val refresh = refreshSelection.editHz
         val panel = device.panelName
         val battery = device.batteryType
         val profile = activeProfile
@@ -838,10 +872,11 @@ class AppState(val context: Context) {
     }
 
     fun updateRefreshTarget(hz: Int) {
-        if (busy || !(hz == 0 || hz in 120..175)) return
-        val next = if (hz == 120) 0 else hz
-        if (refreshTargetHz == next) return
-        refreshTargetHz = next
+        if (busy) return
+        val next = refreshSelection.select(hz) ?: return
+        refreshDraft = null
+        if (refreshSelection == next) return
+        refreshSelection = next
         schedulePlan()
     }
     fun setFastChargeLevel(id: String, level: Int) {
@@ -904,16 +939,23 @@ class AppState(val context: Context) {
     /** Manual lineage override (null returns to auto detection); re-reads image state under that profile. */
     fun selectLineageOverride(lineage: Lineage?) {
         if (busy || lineageOverride == lineage) return
-        lineageOverride = lineage
-        io { refreshEntry() }
+        val img = image ?: return
+        io {
+            val derived = deriveEntry(img, selectedEntry, TuningProfiles.forLineage(lineage ?: img.assessment?.lineage))
+            lineageOverride = lineage
+            publishEntry(derived)
+        }
     }
 
     fun selectEntry(idx: Int) {
         val img = image ?: return
         if (busy || idx !in img.image.entries.indices || idx == selectedEntry) return
-        selectedEntry = idx
-        autoTargetReason = "手动选择条目 #$idx"
-        io { refreshEntry() }
+        io {
+            val derived = deriveEntry(img, idx, activeProfile)
+            selectedEntry = idx
+            autoTargetReason = "手动选择条目 #$idx"
+            publishEntry(derived)
+        }
     }
 
     fun updateSyncSiblingEntries(on: Boolean) {
@@ -923,121 +965,110 @@ class AppState(val context: Context) {
     }
 
     // ---- Runtime display mode selector + refresh-rate test ----------------------------------
+    private fun Display.Mode.asOption() = DisplayModeOption(modeId, physicalWidth, physicalHeight, refreshRate)
+
     private suspend fun reloadDisplayModes() {
         try {
             val dm = context.getSystemService(DisplayManager::class.java)
             val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
-            val dm2 = context.resources.displayMetrics
+            // Keep duplicate-rate IDs until presentation grouping can retain the real active ID.
             val cur = display.mode
-            val fallbackW = if (cur.physicalWidth > 0) cur.physicalWidth else dm2.widthPixels
-            val fallbackH = if (cur.physicalHeight > 0) cur.physicalHeight else dm2.heightPixels
-            // dumpsys display carries the SurfaceFlinger mode id (sfModeId) that
-            // `service call SurfaceFlinger 1035` needs; DisplayManager.Mode does not expose it.
-            val dump = withContext(Dispatchers.IO) { Engine.su("dumpsys display", 25).text }
-            val byDmId = LinkedHashMap<Int, DisplayModeOption>()
-            val re = Regex("mMode=\\{id=(\\d+)[^}]*?sfModeId=(-?\\d+)[^}]*?width=(\\d+)[^}]*?height=(\\d+)[^}]*?fps=([\\d.]+)")
-            for (m in re.findAll(dump)) {
-                val dmId = m.groupValues[1].toIntOrNull() ?: continue
-                val sfId = m.groupValues[2].toIntOrNull() ?: -1
-                val w = m.groupValues[3].toIntOrNull() ?: continue
-                val h = m.groupValues[4].toIntOrNull() ?: continue
-                val fps = m.groupValues[5].toFloatOrNull() ?: continue
-                byDmId[dmId] = DisplayModeOption(dmId, sfId, w, h, fps)
-            }
-            if (byDmId.isNotEmpty()) {
-                displayModes = byDmId.values.sortedWith(compareBy({ it.width.toLong() * it.height }, { it.refreshRate }))
-            } else {
-                val seen = HashSet<Triple<Int, Int, Int>>()
-                val modes = ArrayList<DisplayModeOption>()
-                for (m in display.supportedModes) {
-                    val w = if (m.physicalWidth > 0) m.physicalWidth else fallbackW
-                    val h = if (m.physicalHeight > 0) m.physicalHeight else fallbackH
-                    if (seen.add(Triple(w, h, Math.round(m.refreshRate * 100f)))) {
-                        modes.add(DisplayModeOption(m.modeId, -1, w, h, m.refreshRate))
-                    }
-                }
-                displayModes = modes.sortedWith(compareBy({ it.width.toLong() * it.height }, { it.refreshRate }))
-            }
-            val active = Regex("mActiveModeId=(\\d+)").find(dump)?.groupValues?.get(1)?.toIntOrNull()
-            currentDisplayModeId = active ?: cur.modeId
+            displayModes = (display.supportedModes.toList() + cur).distinctBy { it.modeId }
+                .filter { it.refreshRate.isFinite() && it.refreshRate > 0 && it.physicalWidth > 0 && it.physicalHeight > 0 }
+                .map { it.asOption() }
+            currentDisplayModeId = cur.modeId
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
+            displayModes = emptyList()
+            currentDisplayModeId = -1
             displayMessage = "读取显示模式失败：${e.message ?: e.javaClass.simpleName}"
         }
     }
 
-    fun refreshDisplayModes() { scope.launch { reloadDisplayModes() } }
-
-    suspend fun reloadDisplayModesNow() { reloadDisplayModes() }
+    fun refreshDisplayModes() {
+        if (loadingDisplayModes || switchingDisplayMode != null || restoringDisplay) return
+        displayMessage = null
+        loadingDisplayModes = true
+        scope.launch {
+            try {
+                reloadDisplayModes()
+            } finally {
+                loadingDisplayModes = false
+            }
+        }
+    }
 
     fun openDisplayModeDialog() {
         if (busy) return
-        displayMessage = null
+        canRestoreDisplay = displayPrefs.contains("original")
         displayModeDialogVisible = true
-        scope.launch { reloadDisplayModes() }
+        refreshDisplayModes()
     }
 
     fun dismissDisplayModeDialog() { displayModeDialogVisible = false }
 
-    /**
-     * 系统级切换：`service call SurfaceFlinger 1035 i32 <sfModeId>` 真正切换面板模式（分辨率+刷新率），
-     * 再成对写 system 与 ColorOS 的 secure `oplus_customize_*` 刷新率键；命令经 root 执行。
-     */
     fun applyDisplayMode(option: DisplayModeOption) {
-        if (displayBusy) return
-        displayBusy = true
-        displayMessage = "正在切换系统显示…"
+        if (option !in displayModes) return
+        changeDisplay(option)
+    }
+
+    fun restoreDisplaySettings() {
+        if (canRestoreDisplay) changeDisplay(null)
+    }
+
+    @android.annotation.SuppressLint("UseKtx") // A failed snapshot commit must prevent the switch.
+    private fun changeDisplay(option: DisplayModeOption?) {
+        if (loadingDisplayModes || switchingDisplayMode != null || restoringDisplay) return
+        switchingDisplayMode = option
+        restoringDisplay = option == null
+        displayMessage = null
         scope.launch {
-            val hz = String.format(Locale.US, "%.3f", option.refreshRate)
-            val sb = StringBuilder()
-            if (option.sfModeId >= 0) sb.append("service call SurfaceFlinger 1035 i32 ${option.sfModeId} >/dev/null 2>&1; ")
-            sb.append("settings put system peak_refresh_rate $hz; settings put system min_refresh_rate $hz; ")
-            sb.append("settings put secure oplus_customize_peak_refresh_rate $hz; settings put secure oplus_customize_min_refresh_rate $hz; ")
-            sb.append("settings put secure oplus_customize_screen_refresh_rate 0; ")
-            sb.append("cmd display set-user-preferred-display-mode ${option.width} ${option.height} $hz 2>/dev/null")
-            val r = withContext(Dispatchers.IO) { Engine.su(sb.toString(), 30) }
-            withContext(Dispatchers.IO) { runCatching { Thread.sleep(650) } }
-            reloadDisplayModes()
-            displayBusy = false
-            val actual = displayModes.firstOrNull { it.modeId == currentDisplayModeId }
-            val matches = actual != null && actual.width == option.width && actual.height == option.height &&
-                Math.abs(actual.refreshRate - option.refreshRate) <= 0.1f
-            appliedDisplayOption = if (matches) option else null
-            when {
-                !r.ok -> {
-                    displayMessage = "切换失败：${r.err.trim().ifEmpty { r.text.trim() }.ifEmpty { "退出码 ${r.exit}" }}（需要 root）"
-                    log("显示模式切换失败：${r.err.trim().take(160)}")
+            try {
+                val feedback = withContext(Dispatchers.IO) {
+                    synchronized(displayPrefs) {
+                        val dm = context.getSystemService(DisplayManager::class.java)
+                        val transaction = DisplayTransaction(
+                            user = android.os.Process.myUid() / 100_000,
+                            run = { Engine.su(it, 30) },
+                            load = { displayPrefs.getString("original", null) },
+                            store = { displayPrefs.edit().putString("original", it).commit() },
+                            oplus = Build.BRAND.lowercase(Locale.ROOT) in setOf("realme", "oppo", "oneplus", "oplus"),
+                        )
+                        if (option == null) transaction.restore() else transaction.change(option) {
+                            dm.getDisplay(Display.DEFAULT_DISPLAY)?.mode?.asOption()
+                        }
+                    }
                 }
-                actual == null -> {
-                    displayMessage = "系统仍在应用，暂未能确认实际显示模式"
-                    log("显示模式命令已返回，但未能从 dumpsys display 确认当前模式")
-                }
-                matches -> {
-                    displayMessage = "已切换：${actual.label}"
-                    log("显示模式：SurfaceFlinger 1035 sf=${option.sfModeId} ${actual.label}")
-                }
-                else -> {
-                    displayMessage = "系统未接受该显示模式，当前为 ${actual.label}"
-                    log("显示模式未匹配目标：目标 ${option.label}，实际 ${actual.label}", isError = true)
-                }
+                reloadDisplayModes()
+                displayMessage = feedback
+                log(feedback, isError = !feedback.startsWith("已"))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                displayMessage = "更新显示设置失败，请检查原设置"
+            } finally {
+                canRestoreDisplay = displayPrefs.contains("original")
+                switchingDisplayMode = null
+                restoringDisplay = false
             }
         }
     }
 
     fun openRefreshTestDialog() {
         if (busy) return
-        displayMessage = null
         refreshTestDialogVisible = true
-        scope.launch { reloadDisplayModes() }
     }
 
     fun dismissRefreshTestDialog() { refreshTestDialogVisible = false }
 
     fun checkUpdate(force: Boolean = false) {
-        if (updateState is UpdateUiState.Checking) return
+        if (updateState is UpdateUiState.Checking || updateProgress != null) return
         val now = System.currentTimeMillis()
         val last = updatePrefs.getLong(KEY_UPDATE_LAST_CHECK, 0L)
         if (!force && now - last < 24L * 60 * 60 * 1000) return
         updateState = UpdateUiState.Checking
+        pendingInstallUri = null
         updateMessage = null
         scope.launch(Dispatchers.IO) {
             try {
@@ -1049,7 +1080,7 @@ class AppState(val context: Context) {
                         if (force) updateMessage = "当前已是最新版本"
                         UpdateUiState.UpToDate(force)
                     }
-                    release.tag == ignored -> UpdateUiState.UpToDate(force)
+                    shouldSuppressUpdate(release.tag, ignored, force) -> UpdateUiState.Idle
                     else -> UpdateUiState.Available(release)
                 }
             } catch (e: Exception) {
@@ -1062,7 +1093,7 @@ class AppState(val context: Context) {
 
     fun dismissUpdate(tag: String) {
         updatePrefs.edit().putString(KEY_UPDATE_IGNORED_TAG, tag).apply()
-        updateState = UpdateUiState.UpToDate(false)
+        updateState = UpdateUiState.Idle
         updateMessage = null
     }
 
@@ -1080,7 +1111,7 @@ class AppState(val context: Context) {
     }
 
     fun downloadUpdate(release: UpdateChecker.ReleaseInfo) {
-        if (updateProgress != null) return
+        if (updateProgress != null || (updateState as? UpdateUiState.Available)?.release != release) return
         updateProgress = 0
         updateMessage = null
         scope.launch(Dispatchers.IO) {
@@ -1127,7 +1158,7 @@ class AppState(val context: Context) {
             val location = ExportStorage.selectTree(context, uri)
             exportLocation = location
             exportLocationValid = true
-            signedSavedResult = null
+            patchedSavedResult = null
             resetWriteConfirmations()
             exportMessage = null
             exportMessageIsError = false
@@ -1145,7 +1176,7 @@ class AppState(val context: Context) {
             val location = ExportStorage.resetToDefault(context)
             exportLocation = location
             exportLocationValid = true
-            signedSavedResult = null
+            patchedSavedResult = null
             resetWriteConfirmations()
             exportMessage = null
             exportMessageIsError = false
@@ -1166,7 +1197,7 @@ class AppState(val context: Context) {
         val cacheRequest = ++cacheStatsRequest
         io {
             try {
-                val preserve = sessionToken?.let { File(File(context.cacheDir, "session"), "$it.img") }?.takeIf { it.isFile }
+                val preserve = sessionToken?.let { File(File(context.cacheDir, "session"), "$it.img") }
                 val result = withContext(Dispatchers.IO) {
                     synchronized(sessionCacheLock) {
                         CacheManager.clear(context.cacheDir, context.filesDir, preserve)
@@ -1213,24 +1244,24 @@ class AppState(val context: Context) {
         avbInfo = info
         signedImage = bytes
         signedInfo = infoText
-        signedSavedResult = null
+        patchedSavedResult = null
         return bytes
     }
 
-    /**
-     * Every internally generated AVB-signed image lands in the configured DTBO save location.
-     * Covers both the export button and the signing step that arms the in-app flash confirmation.
-     * Reuses the same saved artifact while the signed bytes are still the current cached result.
-     */
-    private suspend fun ensureSignedImageSaved(): ExportStorage.ExportResult {
-        val bytes = signIfNeeded()
-        // The signed artifact is invalidated together with the plan, so an existing save result
-        // is already tied to the current immutable bytes. Avoid another full-image SHA-256 scan.
-        signedSavedResult?.let { return it }
-        val res = withContext(Dispatchers.IO) {
-            ExportStorage.save(context, SignedImageNaming.fileName(), bytes, exportLocation)
+    /** Keep an unsigned source unsigned. A signing failure must never silently change the output. */
+    private suspend fun ensurePatchedImageSaved(): ExportStorage.ExportResult {
+        val img = checkNotNull(image)
+        val p = checkNotNull(plan)
+        val bytes = if (img.avb == null) p.patchedDtbo else signIfNeeded()
+        patchedSavedResult?.let { previous ->
+            if (withContext(Dispatchers.IO) { ExportStorage.stillSaved(context, previous, exportLocation) }) return previous
+            patchedSavedResult = null
         }
-        signedSavedResult = res
+        val res = withContext(Dispatchers.IO) {
+            val name = if (img.avb == null) "dtbo_unsigned_${p.sha256.take(8)}.img" else SignedImageNaming.fileName()
+            ExportStorage.save(context, name, bytes, exportLocation)
+        }
+        patchedSavedResult = res
         return res
     }
 
@@ -1303,14 +1334,15 @@ class AppState(val context: Context) {
         exportMessage = null
         exportMessageIsError = false
         io {
-            status = "正在生成重签镜像并保存到 ${exportLocation.displayLabel}…"
+            status = "正在生成修改版并保存到 ${exportLocation.displayLabel}…"
             try {
                 if (version != planVersion || plan !== p) throw IllegalStateException("修改设置已变化，请重新导出")
-                val res = ensureSignedImageSaved()
-                val msg = "已导出修改版 DTBO（AVB 重签） → ${res.displayLocation}（${res.size} 字节）"
+                val res = ensurePatchedImageSaved()
+                val signing = if (image?.avb == null) "无 AVB 签名" else "AVB 重签"
+                val msg = "已导出修改版 DTBO（$signing） → ${res.displayLocation}（${res.size} 字节）"
                 exportMessage = msg
                 status = msg
-                log("已用 AOSP testkey 重签并保存修改版 · ${res.displayLocation} · ${res.size} 字节 · SHA ${res.sha256.take(16)}…")
+                log("$msg · SHA ${res.sha256.take(16)}…")
                 refreshCacheStats()
             } catch (e: Exception) {
                 exportMessage = "导出失败：${e.message ?: e.javaClass.simpleName}"
@@ -1320,9 +1352,9 @@ class AppState(val context: Context) {
         }
     }
 
-    private fun flashGateError(): String? {
+    fun flashGateError(): String? {
         if (!device.rootGranted) return "未取得 root 权限"
-        if (!device.bootUnlocked) return "仅 orange + unlocked 允许刷入"
+        if (!device.bootUnlocked) return FLASH_GATE_MESSAGE
         if (activeSlot == null) return "无法识别当前槽位"
         return null
     }
@@ -1332,7 +1364,7 @@ class AppState(val context: Context) {
         if (flashSucceeded) { setFlashMessage("镜像已刷入成功，请先重启设备", isError = false); return }
         val img = image ?: return
         val p = plan ?: return
-            val rawOnly = p.changes.isEmpty()
+        val rawOnly = p.changes.isEmpty()
         val gate = flashGateError()
         if (gate != null) {
             setFlashMessage("刷入门禁：$gate", isError = true)
@@ -1341,12 +1373,10 @@ class AppState(val context: Context) {
         }
         val slot = activeSlot ?: return
         if (!flashConfirm) {
-            if (requireLegacyStoragePermission { flash() }) return
+            if ((!rawOnly || backupBeforeFlash) && requireLegacyStoragePermission { flash() }) return
             val version = planVersion
             val backupPolicy = backupBeforeFlash
             if (rawOnly) {
-                // No tuning changes: the loaded DTBO is itself the payload. Flash it as-is; no
-                // re-signing and no AVB requirement apply.
                 val bytes = img.raw
                 flashConfirm = true
                 confirmedFlashVersion = version
@@ -1358,16 +1388,16 @@ class AppState(val context: Context) {
                 externalConfirm = false
                 lastFlashBackupPath = null
                 val backupNote = if (backupPolicy) "刷入前保存原版镜像" else "刷入前不保存原版镜像"
-                setFlashMessage("待刷入当前镜像原样 ${img.sourceName} · ${bytes.size} 字节 · SHA ${img.sha256.take(16)}…；目标当前槽 ${slot.uppercase()}；$backupNote。再次点击确认写入。")
+                setFlashMessage("当前镜像 ${img.sourceName} · ${bytes.size} 字节 · SHA ${img.sha256.take(16)}…；目标当前槽 ${slot.uppercase()}；$backupNote。再次点击确认写入。")
                 log("待刷入当前槽 ${slot.uppercase()}（dtbo_$slot） · 原样镜像 SHA ${img.sha256.take(16)}")
                 status = "等待确认写入当前槽 ${slot.uppercase()}"
                 return
             }
             io {
-                status = "正在生成重签镜像并保存到 ${exportLocation.displayLabel}…"
+                status = "正在生成修改版并保存到 ${exportLocation.displayLabel}…"
                 try {
-                    val saved = ensureSignedImageSaved()
-                    val bytes = signedImage ?: throw IllegalStateException("重签镜像未生成")
+                    val saved = ensurePatchedImageSaved()
+                    val info = if (img.avb == null) "无 AVB 签名 · ${saved.size} 字节" else checkNotNull(signedInfo)
                     flashConfirm = true
                     confirmedFlashVersion = version
                     confirmedFlashSlot = slot
@@ -1378,16 +1408,20 @@ class AppState(val context: Context) {
                     externalConfirm = false
                     lastFlashBackupPath = null
                     val backupNote = if (backupPolicy) "刷入前保存原版镜像" else "刷入前不保存原版镜像"
-                    setFlashMessage("${signedInfo}；已保存 ${saved.displayLocation}；目标当前槽 ${slot.uppercase()}；$backupNote。再次点击确认写入。")
+                    setFlashMessage("$info；已保存 ${saved.displayLocation}；目标当前槽 ${slot.uppercase()}；$backupNote。再次点击确认写入。")
                     log("待刷入当前槽 ${slot.uppercase()}（dtbo_$slot） · SHA ${saved.sha256.take(16)} · 已保存 ${saved.displayLocation}")
-                    status = "重签完成，已保存 ${saved.displayLocation}，等待确认写入当前槽 ${slot.uppercase()}"
+                    status = "已保存 ${saved.displayLocation}，等待确认写入当前槽 ${slot.uppercase()}"
                 } catch (e: Exception) {
-                    setFlashMessage("重签镜像生成或保存失败：${e.message ?: e.javaClass.simpleName}", isError = true)
+                    setFlashMessage("修改版生成或保存失败：${e.message ?: e.javaClass.simpleName}", isError = true)
                     throw e
                 }
             }
         } else {
-            val prepared = if (rawOnly) img.raw else signedImage
+            val prepared = when {
+                rawOnly -> img.raw
+                img.avb == null -> p.patchedDtbo
+                else -> signedImage
+            }
             if (confirmedFlashVersion != planVersion || confirmedFlashSlot != slot ||
                 confirmedFlashBackup != backupBeforeFlash || prepared == null
             ) {
@@ -1403,6 +1437,14 @@ class AppState(val context: Context) {
             val bytesToFlash = prepared
             val backupPolicy = backupBeforeFlash
             io {
+                if (!rawOnly) {
+                    val saved = patchedSavedResult
+                    if (saved == null || !withContext(Dispatchers.IO) { ExportStorage.stillSaved(context, saved, exportLocation) }) {
+                        patchedSavedResult = null
+                        setFlashMessage("已导出的镜像已更改或无法读取，请重新保存并确认", isError = true)
+                        return@io
+                    }
+                }
                 status = "正在写入当前槽 ${slot.uppercase()}（dtbo_$slot）…"
                 lastFlashBackupPath = null
                 val res = withContext(Dispatchers.IO) {
@@ -1431,16 +1473,17 @@ class AppState(val context: Context) {
         return fromProvider?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "selected.img"
     }
 
-    /** Select any structurally valid DTBO image; AVB signature and partition size are not required. */
+    /** Selection checks structure only. Final verification uses the live target and original bytes. */
     fun pickFlashUri(uri: Uri) = io {
         resetWriteConfirmations()
         status = "正在读取所选 dtbo 镜像…"
         try {
             val name = withContext(Dispatchers.IO) { queryDisplayName(uri) }
             val bytes = withContext(Dispatchers.IO) { readUriBytes(uri) }
-            val loaded = withContext(Dispatchers.IO) { Engine.loadFromBytes(name, bytes) }
-            val sha = loaded.sha256
-            val entries = loaded.image.entries.size
+            val (sha, entries) = withContext(Dispatchers.IO) {
+                val count = validateFlashDtbo(bytes)
+                sha256Hex(bytes) to count
+            }
             externalFlash = ExternalFlash(name, bytes, sha, entries)
             status = "所选镜像已载入 · $name"
             log("外部刷入镜像已载入 · $name · ${bytes.size} 字节 · $entries 条目 · SHA ${sha.take(16)}…")
@@ -1481,7 +1524,7 @@ class AppState(val context: Context) {
             confirmedExternalBackup = backupBeforeFlash
             lastFlashBackupPath = null
             val backupNote = if (backupBeforeFlash) "刷入前保存原版镜像" else "刷入前不保存原版镜像"
-            setFlashMessage("待刷入所选镜像 ${ext.name} · ${ext.bytes.size} 字节 · SHA ${ext.sha256.take(16)}…；目标当前槽 ${slot.uppercase()}；$backupNote。再次点击确认写入。")
+            setFlashMessage("所选镜像 ${ext.name} · ${ext.bytes.size} 字节 · SHA ${ext.sha256.take(16)}…；目标当前槽 ${slot.uppercase()}；$backupNote。再次点击确认写入。")
             log("待刷入外部镜像 ${ext.name} · SHA ${ext.sha256.take(16)}")
             return
         }
@@ -1610,28 +1653,30 @@ class AppState(val context: Context) {
     /** Selects a preset on the page; nothing is written until applyCloudReset() is tapped. */
     fun selectFakePrjname(value: String) {
         val v = value.trim()
+        if (busy) return
         if (!CloudCode.isValid(v)) { cloudMessage = "机型代码需为 5–6 位数字"; return }
         cloudSelectedPrjname = v
         cloudSelectionTouched = true
         cloudMessage = if (v == fakePrjname) "已选择机型代码 $v" else "已选择机型代码 $v，点击下方按钮应用"
     }
 
-    /** One tap: persist the selected model code, clear com.oplus.cosa data, then write modified model cache. */
+    /** Publish the selection only after the cache update passes readback. */
     fun applyCloudReset() {
-        if (busy) return
+        if (busy || cloudStatusBusy) return
         val code = cloudSelectedPrjname.trim()
         if (!CloudCode.isValid(code)) { cloudMessage = "机型代码需为 5–6 位数字"; return }
-        fakePrjname = code
-        cloudSelectedPrjname = code
-        cloudSelectionTouched = false
-        cloudPrefs.edit().putString(CloudControl.KEY_PRJ, code).apply()
         io {
-            status = "正在写入机型并重置云控…"
-            val remoteOk = withContext(Dispatchers.IO) { LsposedBridge.writeFakePrjname(code) }
+            status = "正在停止云控、清空数据并写入新机型…"
             val res = withContext(Dispatchers.IO) { CloudReset.apply(context.applicationContext, code) }
+            val remoteOk = if (res.ok) {
+                fakePrjname = code
+                cloudSelectionTouched = false
+                cloudPrefs.edit().putString(CloudControl.KEY_PRJ, code).apply()
+                withContext(Dispatchers.IO) { LsposedBridge.writeFakePrjname(code) }
+            } else false
             cloudMessage = if (res.ok && !remoteOk)
                 "${res.message}；LSPosed 未连接，Hook 配置未写入（仅写入云控缓存）" else res.message
-            log("云控重置：${res.message}")
+            log("云控机型：${res.message}", isError = !res.ok)
             status = "就绪"
             refreshCloudStatus(force = true)
         }
@@ -1647,6 +1692,7 @@ class AppState(val context: Context) {
         const val KEY_BUNDLE_SHUTDOWN = "dtbo_session_shutdown"
         const val KEY_BUNDLE_SHUTDOWN_TOUCHED = "dtbo_session_shutdown_touched"
         const val KEY_BUNDLE_REFRESH = "dtbo_session_refresh"
+        const val KEY_BUNDLE_DRAFT = "dtbo_session_draft"
         const val KEY_BUNDLE_FAST_VALUES = "dtbo_session_fast_values"
         const val KEY_BUNDLE_FAST_TOGGLES = "dtbo_session_fast_toggles"
         const val KEY_BUNDLE_FAST_RESTORE = "dtbo_session_fast_restore"
@@ -1658,7 +1704,6 @@ class AppState(val context: Context) {
         const val KEY_BUNDLE_TAB = "dtbo_session_tab"
         const val KEY_BUNDLE_SCROLL = "dtbo_session_scroll_"
         const val PAGE_COUNT = 5
-        const val MAX_IMAGE_BYTES = 64L * 1024 * 1024
         const val CLOUD_STATUS_TTL_MS = 3000L
     }
 }

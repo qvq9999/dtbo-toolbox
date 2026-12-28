@@ -20,19 +20,21 @@ class ShutdownPlanTest {
     private val panel = "AB849 P1 A0022"
     private val battery = "silicon_p_x24"
 
-    private fun base(): LoadedImage? =
-        if (realFile.isFile) Engine.loadFromBytes("real-dtbo-a.img", realFile.readBytes()) else null
+    private fun base(): LoadedImage {
+        org.junit.Assume.assumeTrue("Missing c17 fixture", realFile.isFile)
+        return Engine.loadFromBytes("real-dtbo-a.img", realFile.readBytes())
+    }
 
     @Test
     fun untouchedPlanProducesNoChanges() {
-        val img = base() ?: return
+        val img = base()
         val plan = Engine.buildPlan(img, 2, false, null, 0, panel, battery)
         assertTrue("no controls touched means no tuning changes", plan.changes.isEmpty())
     }
 
     @Test
     fun shutdownCanBeRaisedFrom2950To3000And3060Ceiling() {
-        val img = base() ?: return
+        val img = base()
         val low = Engine.buildPlan(img, 2, false, 2950, 0, panel, battery)
         assertTrue(low.changes.isNotEmpty())
         val lowImg = Engine.loadFromBytes("low.img", low.patchedDtbo)
@@ -56,7 +58,7 @@ class ShutdownPlanTest {
 
     @Test
     fun shutdownPlanKeepsNonTargetEntriesByteIdentical() {
-        val img = base() ?: return
+        val img = base()
         val plan = Engine.buildPlan(img, 2, false, 2950, 0, panel, battery)
         assertTrue(plan.changes.isNotEmpty())
         val out = Engine.loadFromBytes("edited.img", plan.patchedDtbo)
@@ -73,12 +75,15 @@ class ShutdownPlanTest {
 
     @Test
     fun shutdownBaselineIsReadFromTheLoadedImage() {
-        val stock = base() ?: return
+        val stock = base()
         assertEquals(3000, PowerEditor.currentShutdownMv(FdtBlob.parse(stock.image.entries[2].dtBytes)))
-        if (productFile.isFile) {
-            val product = Engine.loadFromBytes("finished.img", productFile.readBytes())
-            assertEquals(2800, PowerEditor.currentShutdownMv(FdtBlob.parse(product.image.entries[2].dtBytes)))
-        }
+    }
+
+    @Test
+    fun productShutdownBaselineIsReadFromTheImage() {
+        org.junit.Assume.assumeTrue("Missing c17 product", productFile.isFile)
+        val product = Engine.loadFromBytes("finished.img", productFile.readBytes())
+        assertEquals(2800, PowerEditor.currentShutdownMv(FdtBlob.parse(product.image.entries[2].dtBytes)))
     }
 
     @Test
@@ -94,8 +99,12 @@ class ShutdownPlanTest {
         assertEquals(3, shutdownSliderLevel(3000, 2800, true))
         assertEquals(3, shutdownSliderLevel(3000, 3000, false))
 
+    }
+
+    @Test
+    fun c16EndpointCanBeEdited() {
         val c16Third = File("../../GT7PRO16系统第三方修改版.img")
-        if (!c16Third.isFile) return
+        org.junit.Assume.assumeTrue("Missing fixture: ${c16Third.name}", c16Third.isFile)
         val img = Engine.loadFromBytes("c16-third.img", c16Third.readBytes())
         val profile = TuningProfiles.C16_PROFILE
         val entry = 0

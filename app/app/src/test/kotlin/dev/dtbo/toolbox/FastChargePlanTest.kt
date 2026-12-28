@@ -20,12 +20,14 @@ class FastChargePlanTest {
     private val panel = "AB849 P1 A0022"
     private val battery = "silicon_p_x24"
 
-    private fun base(): LoadedImage? =
-        if (realFile.isFile) Engine.loadFromBytes("real-dtbo-a.img", realFile.readBytes()) else null
+    private fun base(): LoadedImage {
+        org.junit.Assume.assumeTrue("Missing c17 fixture", realFile.isFile)
+        return Engine.loadFromBytes("real-dtbo-a.img", realFile.readBytes())
+    }
 
     @Test
     fun maxedConfigAppliesExactCoreSequenceWithoutTouchingOtherEntries() {
-        val img = base() ?: return
+        val img = base()
         val plan = Engine.buildPlan(
             img, 2, false, PowerEditor.PRODUCT_TARGET_MV, 175, panel, battery, FastChargeConfig.maxed(),
         )
@@ -45,7 +47,7 @@ class FastChargePlanTest {
 
     @Test
     fun partialCustomValueChangesOnlyItsOwnedFields() {
-        val img = base() ?: return
+        val img = base()
         val cfg = FastChargeConfig(mapOf("w_pd_icl" to 1))
         val plan = Engine.buildPlan(img, 2, false, null, 0, panel, battery, cfg)
         assertEquals(1, plan.changes.size)
@@ -60,7 +62,7 @@ class FastChargePlanTest {
 
     @Test
     fun outOfRangeFastChargeValueRejectsPlan() {
-        val img = base() ?: return
+        val img = base()
         val rejected = runCatching {
             Engine.buildPlan(img, 2, false, null, 0, panel, battery, FastChargeConfig(mapOf("w_pd_icl" to 99)))
         }
@@ -68,22 +70,25 @@ class FastChargePlanTest {
     }
 
     @Test
-    fun refreshOptionsAreRefusedForNonProductPanel() {
-        val img = base() ?: return
+    fun supportedPanelAcceptsExtendedRefresh() {
+        val img = base()
         val official = Engine.buildPlan(img, 2, false, null, 120, panel, battery)
         assertTrue("120Hz must keep official stock timings", official.changes.isEmpty())
         val extended = Engine.buildPlan(img, 2, false, null, 175, panel, battery)
         assertTrue(extended.changes.any { it.property == "product_timing_set" })
-        if (oldFile.isFile) {
-            val old = Engine.loadFromBytes("old.img", oldFile.readBytes())
-            val legacy = Engine.buildPlan(old, 2, false, null, 175, null, null)
-            assertTrue("AA613 panels are no longer adapted for display overclock", legacy.changes.isEmpty())
-        }
+    }
+
+    @Test
+    fun refreshOptionsAreRefusedForNonProductPanel() {
+        org.junit.Assume.assumeTrue("Missing optional dtbo700.img", oldFile.isFile)
+        val old = Engine.loadFromBytes("old.img", oldFile.readBytes())
+        val legacy = Engine.buildPlan(old, 2, false, null, 175, null, null)
+        assertTrue("AA613 panels are no longer adapted for display overclock", legacy.changes.isEmpty())
     }
 
     @Test
     fun importedFinishedImageStateIsDetectedAndNeedsNoChanges() {
-        if (!productFile.isFile) return
+        org.junit.Assume.assumeTrue("Missing fixture: ${productFile.name}", productFile.isFile)
         val img = Engine.loadFromBytes("finished.img", productFile.readBytes())
         val blob = Engine.inspectEntry(img, 2)
         val fc = FastChargeEditor.detectConfig(blob)
@@ -97,7 +102,7 @@ class FastChargePlanTest {
 
     @Test
     fun loweringALevelOnFinishedImageProducesARealEdit() {
-        if (!productFile.isFile) return
+        org.junit.Assume.assumeTrue("Missing fixture: ${productFile.name}", productFile.isFile)
         val img = Engine.loadFromBytes("finished.img", productFile.readBytes())
         val baseline = FastChargeEditor.detectConfig(Engine.inspectEntry(img, 2))
         val edited = baseline.copy(values = baseline.values + ("w_pd_icl" to 2))
@@ -119,7 +124,7 @@ class FastChargePlanTest {
 
     @Test
     fun selectingDefaultOnFinishedImageRestoresStockRefreshTimings() {
-        if (!productFile.isFile) return
+        org.junit.Assume.assumeTrue("Missing fixture: ${productFile.name}", productFile.isFile)
         val img = Engine.loadFromBytes("finished.img", productFile.readBytes())
         val before = Engine.inspectEntry(img, 2)
         assertEquals(175, DisplayEditor.currentRefreshHz(before, DisplayEditor.PANEL_AB849_A0022))
@@ -138,7 +143,7 @@ class FastChargePlanTest {
             assertArrayEquals("entry #$i must stay byte-identical", img.image.entries[i].dtBytes, out.image.entries[i].dtBytes)
         }
         // On a stock image the same "default" selection stays a byte-identical no-op.
-        val stock = base() ?: return
+        val stock = base()
         val official = Engine.buildPlan(stock, 2, false, null, 0, panel, battery, null)
         assertTrue(official.changes.isEmpty())
         assertArrayEquals(stock.image.entries[2].dtBytes, official.patchedDtbo.let { Engine.loadFromBytes("same.img", it).image.entries[2].dtBytes })
@@ -146,7 +151,7 @@ class FastChargePlanTest {
 
     @Test
     fun turningOffStructuralTogglesOnFinishedImageRestoresFactoryStructure() {
-        if (!productFile.isFile) return
+        org.junit.Assume.assumeTrue("Missing fixture: ${productFile.name}", productFile.isFile)
         val img = Engine.loadFromBytes("finished.img", productFile.readBytes())
         val baseline = FastChargeEditor.detectConfig(Engine.inspectEntry(img, 2))
         assertEquals(FastChargeEditor.toggles.size, baseline.toggles.size)

@@ -201,7 +201,7 @@ object CloudPaths {
     fun ceCandidates(appDataDir: String?, userId: Int): LinkedHashSet<String> = LinkedHashSet<String>().apply {
         appDataDir?.takeIf { it.isNotBlank() }?.let { add(it) }
         add("/data/user/$userId/${CloudControl.TARGET_PACKAGE}")
-        add("/data/data/${CloudControl.TARGET_PACKAGE}")
+        if (userId == 0) add("/data/data/${CloudControl.TARGET_PACKAGE}")
         add("/data_mirror/data_ce/default/$userId/${CloudControl.TARGET_PACKAGE}")
     }
 

@@ -12,6 +12,12 @@ import java.io.InputStream
 import java.io.OutputStream
 
 class UpdateCheckerTest {
+    @Test fun ignoreOnlyAffectsAutomaticChecksOfTheSameVersion() {
+        org.junit.Assert.assertTrue(shouldSuppressUpdate("v2", "v2", false))
+        org.junit.Assert.assertFalse(shouldSuppressUpdate("v2", "v2", true))
+        org.junit.Assert.assertFalse(shouldSuppressUpdate("v3", "v2", false))
+    }
+
     private val data = ByteArray(160 * 1024) { it.toByte() }
 
     @Test

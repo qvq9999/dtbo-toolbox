@@ -156,8 +156,8 @@ class FdtBlob(
             )
             if (h.version < 16) throw FdtException("unsupported FDT version ${h.version}")
             if (h.totalsize < 40 || h.totalsize > b.size) throw FdtException("FDT totalsize ${h.totalsize} exceeds buffer ${b.size}")
-            if (h.offStruct < 40 || h.offStruct + h.sizeStruct > h.totalsize) throw FdtException("struct block out of range")
-            if (h.offStrings < 40 || h.offStrings + h.sizeStrings > h.totalsize) throw FdtException("strings block out of range")
+            if (h.offStruct < 40 || h.sizeStruct < 0 || h.offStruct > h.totalsize - h.sizeStruct) throw FdtException("struct block out of range")
+            if (h.offStrings < 40 || h.sizeStrings < 0 || h.offStrings > h.totalsize - h.sizeStrings) throw FdtException("strings block out of range")
             return h
         }
 
@@ -201,7 +201,7 @@ class FdtBlob(
                     FDT_PROP -> {
                         if (p + 8 > structEnd) throw FdtException("truncated property header")
                         val len = readBe32(bytes, p); val nameoff = readBe32(bytes, p + 4); p += 8
-                        if (len < 0 || p + len > limit) throw FdtException("property length $len out of range")
+                        if (len < 0 || len > structEnd - p) throw FdtException("property length $len out of range")
                         if (nameoff < 0 || nameoff >= h.sizeStrings) throw FdtException("property nameoff $nameoff out of range")
                         val pname = nameAt(h.offStrings + nameoff)
                         val value = bytes.copyOfRange(p, p + len)
